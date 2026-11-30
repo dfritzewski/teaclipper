@@ -1,0 +1,1277 @@
+from collections.abc import Iterable
+import csv
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import warnings
+from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
+
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+from numpy.polynomial.chebyshev import chebfit, chebval
+from scipy.optimize import minimize_scalar
+
+AMIGO_HEADER = (
+    "# per           e_per           ampl           e_ampl           "
+    "phase           e_phase           stopcrit"
+)
+AMIGO_DELIMITER = (
+    "***************************************************************************************************************"
+)
+
+TicInput = Union[int, float, str, Iterable[Union[int, float, str]]]
+
+
+# =============================================================================
+# 1. Path Resolution & star_shadow Loader
+# =============================================================================
+
+def _normalize_tics(tic: TicInput) -> List[int]:
+    """Normalize a single TIC (int/float/str) or list-like of TICs into List[int]."""
+    if isinstance(tic, (int, float, np.integer, np.floating, str)):
+        raw_items = [tic]
+    elif isinstance(tic, Iterable):
+        raw_items = list(tic)
+    else:
+        raise TypeError(f"Unsupported TIC type: {type(tic)}")
+
+    tics: List[int] = []
+    for item in raw_items:
+        if item is None or (isinstance(item, (float, np.floating)) and not np.isfinite(item)):
+            continue
+        tics.append(int(round(float(item))))
+    return tics
+
+
+def resolve_star_shadow_file(
+    tic: int,
+    red_name: str,
+    base_dir: Union[str, Path] = ".",
+) -> Path:
+    """
+    Locate the star_shadow pre-whitening output file inside:
+      <base_dir>/STS/<red_name>/lc_tic<tic>_corrected_stitched_analysis/
+    """
+    sts_red_dir = Path(base_dir) / "STS" / red_name
+    if not sts_red_dir.exists():
+        raise FileNotFoundError(f"STS reduction folder not found: {sts_red_dir}")
+
+    # Primary expected folder name from standard pipeline structure
+    candidate_dirs = [sts_red_dir / f"lc_tic{tic}_corrected_stitched_analysis"]
+    # Fallback glob in case light-curve prefix varies slightly
+    candidate_dirs.extend(sorted(sts_red_dir.glob(f"*tic{tic}*_analysis")))
+
+    for analysis_dir in candidate_dirs:
+        if analysis_dir.is_dir():
+            for ext in ("*.hdf5", "*.h5", "*.csv"):
+                matches = sorted(analysis_dir.glob(ext))
+                if matches:
+                    return matches[0]
+
+    # Secondary check: file directly inside STS/<red_name>/
+    for ext in ("*.hdf5", "*.h5"):
+        matches = sorted(sts_red_dir.glob(f"*tic{tic}*{ext[1:]}"))
+        if matches:
+            return matches[0]
+
+    raise FileNotFoundError(
+        f"No star_shadow output (.hdf5/.h5/.csv) found for TIC {tic} in {sts_red_dir}"
+    )
+
+
+@dataclass
+class PeakList:
+    """Container for pre-whitened frequencies and parameters from star_shadow."""
+    freq: np.ndarray               # d^-1
+    amp: np.ndarray                # ppm or relative flux
+    snr: np.ndarray                # signal-to-noise ratio
+    freq_err: np.ndarray           # d^-1
+    amp_err: np.ndarray            # same units as amp
+    phase: np.ndarray              # radians
+    phase_err: np.ndarray          # radians
+    stopcrit: np.ndarray           # star_shadow stopping criterion value
+    f_orb: Optional[float] = None  # orbital frequency if eclipsing binary
+    tic: int = 0
+    star_id: str = "target"
+    is_comb_or_harm: np.ndarray = field(init=False)
+
+    def __post_init__(self):
+        order = np.argsort(self.freq)
+        self.freq = np.asarray(self.freq, dtype=float)[order]
+        self.amp = np.asarray(self.amp, dtype=float)[order]
+        self.snr = np.asarray(self.snr, dtype=float)[order]
+        self.freq_err = np.asarray(self.freq_err, dtype=float)[order]
+        self.amp_err = np.asarray(self.amp_err, dtype=float)[order]
+        self.phase = np.asarray(self.phase, dtype=float)[order]
+        self.phase_err = np.asarray(self.phase_err, dtype=float)[order]
+        self.stopcrit = np.asarray(self.stopcrit, dtype=float)[order]
+        self.is_comb_or_harm = np.zeros(len(self.freq), dtype=bool)
+
+
+def load_star_shadow(
+    filepath: Union[str, Path],
+    tic: int = 0,
+    min_snr: float = 3.0,
+) -> PeakList:
+    """
+    Load pre-whitened frequencies, amplitudes, phases, errors, and stopcrit
+    from a star_shadow HDF5 or ASCII CSV output.
+    """
+    path = Path(filepath)
+    f_orb = None
+
+    if path.suffix.lower() in {".h5", ".hdf5"}:
+        with h5py.File(path, "r") as f:
+            def _get_dataset(candidates):
+                for key in candidates:
+                    if key in f:
+                        return np.array(f[key], dtype=float).ravel()
+                for grp in f.values():
+                    if isinstance(grp, h5py.Group):
+                        for key in candidates:
+                            if key in grp:
+                                return np.array(grp[key], dtype=float).ravel()
+                return None
+
+            freq = _get_dataset(["f_n", "frequencies", "freq"])
+            amp = _get_dataset(["a_n", "amplitudes", "amp", "ampl"])
+            freq_err = _get_dataset(["f_n_err", "e_f_n", "freq_err"])
+            amp_err = _get_dataset(["a_n_err", "e_a_n", "amp_err", "e_ampl"])
+            phase = _get_dataset(["ph_n", "phases", "phase"])
+            phase_err = _get_dataset(["ph_n_err", "e_ph_n", "phase_err", "e_phase"])
+            stopcrit = _get_dataset(["stopcrit", "stop_crit"])
+            snr = _get_dataset(["snr", "s_n"])
+            orb_arr = _get_dataset(["f_orb", "orbital_frequency"])
+            if orb_arr is not None and len(orb_arr) > 0 and np.isfinite(orb_arr[0]):
+                f_orb = float(orb_arr[0])
+
+    else:
+        data = np.genfromtxt(path, delimiter=None, names=True, comments="#")
+        names = set(data.dtype.names or [])
+        freq = data["f_n"] if "f_n" in names else (data["freq"] if "freq" in names else 1.0 / data["per"])
+        amp = data["a_n"] if "a_n" in names else (data["ampl"] if "ampl" in names else data["amp"])
+        freq_err = data["e_f_n"] if "e_f_n" in names else (data["f_n_err"] if "f_n_err" in names else np.full_like(freq, 1e-4))
+        amp_err = data["e_a_n"] if "e_a_n" in names else (data["a_n_err"] if "a_n_err" in names else None)
+        phase = data["ph_n"] if "ph_n" in names else (data["phase"] if "phase" in names else None)
+        phase_err = data["e_ph_n"] if "e_ph_n" in names else (data["ph_n_err"] if "ph_n_err" in names else None)
+        stopcrit = data["stopcrit"] if "stopcrit" in names else None
+        snr = data["snr"] if "snr" in names else None
+
+    if freq is None or amp is None:
+        raise ValueError(f"Could not locate frequency/amplitude arrays in {path}")
+
+    if freq_err is None:
+        freq_err = np.full_like(freq, 1e-4)
+
+    if snr is None:
+        if amp_err is not None and np.all(amp_err > 0):
+            snr = (amp / amp_err) * np.sqrt(np.pi / 4.0)
+        elif stopcrit is not None and np.all(stopcrit > 0):
+            snr = stopcrit.copy()
+        else:
+            noise_floor = np.percentile(amp, 25) / 3.0
+            snr = amp / max(noise_floor, 1e-12)
+
+    if amp_err is None:
+        amp_err = amp / np.maximum(snr, 1.0)
+    if phase is None:
+        phase = np.zeros_like(freq)
+    if phase_err is None:
+        phase_err = np.full_like(freq, 0.05)
+    if stopcrit is None:
+        stopcrit = snr.copy()
+
+    mask = np.isfinite(freq) & (freq > 0) & (snr >= min_snr)
+    star_label = f"TIC{tic}" if tic else path.stem
+    return PeakList(
+        freq=freq[mask],
+        amp=amp[mask],
+        snr=snr[mask],
+        freq_err=np.maximum(freq_err[mask], 1e-7),
+        amp_err=np.maximum(amp_err[mask], 1e-7),
+        phase=phase[mask],
+        phase_err=np.maximum(phase_err[mask], 1e-5),
+        stopcrit=stopcrit[mask],
+        f_orb=f_orb,
+        tic=tic,
+        star_id=star_label,
+    )
+
+
+# =============================================================================
+# 2. GYRE TAR Eigenvalue Evaluator ($GYRE_DIR)
+# =============================================================================
+
+class GyreTarEvaluator:
+    """
+    Evaluates Laplace tidal eigenvalues lambda_{k,m}(q), with q = 2 f_rot / f_co,
+    from GYRE's pre-computed fits in <GYRE_DIR>/data/tar/tar_fit.m{m:+d}.k{k:+d}.h5.
+
+    The tables store the Chebyshev fit of lambda / (q^2 + l(l+1)), l = |m| + k, as
+    function values at the extrema u_j = cos(j pi / n) of the fit variable
+    u = (2x - (x_a + x_b)) / (x_a - x_b), with x = atan(q) / (pi / 2)
+    (see GYRE src/tar/tar_fit_m.fypp). Only gravito-inertial modes (k >= 0) are
+    read from the tables.
+
+    If no table is available a crude asymptotic approximation is used (with a
+    warning) unless ``allow_fallback`` is False; it can be off by ~8% in lambda.
+    """
+
+    def __init__(self, gyre_path: Optional[str] = None, allow_fallback: bool = True):
+        env_path = gyre_path or os.environ.get("GYRE_DIR") or os.environ.get("GYRE_PATH")
+        self.tar_dir = Path(env_path) / "data" / "tar" if env_path else None
+        self.allow_fallback = allow_fallback
+        self._cache: Dict[Tuple[int, int], callable] = {}
+        self._warned: set = set()
+
+    def _load_gyre_cheb_table(self, k: int, m: int) -> Optional[callable]:
+        if k < 0 or self.tar_dir is None:
+            return None
+
+        fname = self.tar_dir / f"tar_fit.m{m:+d}.k{k:+d}.h5"
+        if not fname.exists():
+            return None
+
+        with h5py.File(fname, "r") as f:
+            vals = np.array(f["cf/f"], dtype=float)
+            x_a = float(f["cf"].attrs["x_a"])
+            x_b = float(f["cf"].attrs["x_b"])
+
+        n = len(vals) - 1
+        coeffs = chebfit(np.cos(np.arange(n + 1) * np.pi / n), vals, n)
+        l = abs(m) + k
+
+        def eval_fn(q) -> np.ndarray:
+            q_arr = np.atleast_1d(np.asarray(q, dtype=float))
+            out = np.full(q_arr.shape, np.nan)
+            ok = np.isfinite(q_arr)
+            x = np.arctan(q_arr[ok]) / (0.5 * np.pi)
+            u = (2.0 * x - (x_a + x_b)) / (x_a - x_b)
+            out[ok] = chebval(u, coeffs) * (q_arr[ok] ** 2 + l * (l + 1.0))
+            return out
+
+        return eval_fn
+
+    @staticmethod
+    def _asymptotic_lambda(k: int, m: int, s: np.ndarray) -> np.ndarray:
+        s = np.asarray(s, dtype=float)
+        if k >= 0:
+            l = k + abs(m)
+            lam0 = l * (l + 1.0)
+            if k == 0 and m > 0:
+                return (m**2) + (lam0 - m**2) / (1.0 + 0.55 * s + 0.12 * s**2)
+            return lam0 + ((2 * k + 1) ** 2) * (s**2) / (1.0 + 1.0 / np.maximum(s, 1e-3))
+        else:
+            s_crit = (abs(m) + abs(k) - 1) * (abs(m) + abs(k)) / max(abs(m), 1)
+            return np.where(
+                s > s_crit,
+                ((s - s_crit) ** 2) / ((2 * abs(k) - 1) ** 2),
+                np.nan,
+            )
+
+    def __call__(self, k: int, m: int, s: np.ndarray) -> np.ndarray:
+        if (k, m) not in self._cache:
+            fn = self._load_gyre_cheb_table(k, m)
+            if fn is None:
+                if not self.allow_fallback:
+                    raise FileNotFoundError(
+                        f"GYRE tar_fit table for k={k}, m={m} not found in {self.tar_dir} "
+                        "(set $GYRE_DIR)"
+                    )
+                if (k, m) not in self._warned:
+                    warnings.warn(
+                        f"No GYRE tar_fit table for (k={k}, m={m}); using the crude "
+                        "asymptotic approximation. Set $GYRE_DIR for accurate results.",
+                        stacklevel=2,
+                    )
+                    self._warned.add((k, m))
+                fn = lambda x, _k=k, _m=m: np.atleast_1d(self._asymptotic_lambda(_k, _m, x))
+            self._cache[(k, m)] = fn
+        return self._cache[(k, m)](s)
+
+
+# =============================================================================
+# 3. Pattern Solver & Multi-Mode Search (all matching is done in period space)
+# =============================================================================
+
+@dataclass
+class PatternCandidate:
+    k: int
+    m: int
+    f_rot: float                        # d^-1
+    pi_0: float                         # seconds
+    alpha_g: float                      # phase offset in [0, 1)
+    chi2_red: float                     # mean squared P_eq residual in units of the match tolerance
+    score: float                        # log-likelihood ratio vs. chance alignment
+    matched_indices: List[int]          # indices into PeakList
+    matched_n: List[int]                # assigned radial orders
+    predicted_ladder: Dict[int, float]  # n -> predicted f_in (d^-1)
+
+
+def flag_combinations_and_harmonics(peaks: PeakList, tol: float = 1.5e-3) -> None:
+    """Flag peaks matching f_i +/- f_j, 2*f_i, 3*f_i, or orbital harmonics n*f_orb."""
+    n_peaks = len(peaks.freq)
+    top_idx = np.argsort(peaks.amp)[::-1][: min(8, n_peaks)]
+
+    combos = set()
+    for i in top_idx:
+        combos.add(2.0 * peaks.freq[i])
+        combos.add(3.0 * peaks.freq[i])
+        for j in top_idx:
+            if i != j:
+                combos.add(peaks.freq[i] + peaks.freq[j])
+                combos.add(abs(peaks.freq[i] - peaks.freq[j]))
+
+    if peaks.f_orb is not None and peaks.f_orb > 0:
+        for mult in range(1, 41):
+            combos.add(mult * peaks.f_orb)
+
+    combo_arr = np.array(list(combos))
+    for idx in range(n_peaks):
+        if idx in top_idx[:3]:
+            continue
+        if np.any(np.abs(combo_arr - peaks.freq[idx]) <= tol):
+            peaks.is_comb_or_harm[idx] = True
+
+
+S_MAX = 25.0  # largest spin parameter 2 f_rot / f_co considered
+
+
+def _f_co_and_s(f_in: np.ndarray, f_rot, k: int, m: int) -> Tuple[np.ndarray, np.ndarray]:
+    f_co = (f_in - m * f_rot) if k >= 0 else (m * f_rot - f_in)
+    valid = f_co > 1e-5
+    s = np.where(valid, 2.0 * f_rot / np.maximum(f_co, 1e-5), np.nan)
+    return f_co, s
+
+
+def _p_eq(f_in, f_rot, k: int, m: int, tar_eval) -> np.ndarray:
+    """Non-rotating equivalent period P_eq = P_co sqrt(lambda) [s]; NaN where undefined."""
+    f_in, f_rot = np.broadcast_arrays(np.asarray(f_in, dtype=float), np.asarray(f_rot, dtype=float))
+    f_co, s = _f_co_and_s(f_in, f_rot, k, m)
+    ok = np.isfinite(s) & (s > 0) & (s <= S_MAX)
+    lam = np.full(s.shape, np.nan)
+    if np.any(ok):
+        lam[ok] = tar_eval(k, m, s[ok])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p = 86400.0 / f_co * np.sqrt(lam)
+    p[~(lam > 0)] = np.nan
+    return p
+
+
+def _rayleigh_candidates(
+    seed_freq: np.ndarray,
+    seed_weight: np.ndarray,
+    tar_eval,
+    k: int,
+    m: int,
+    f_rot_grid: np.ndarray,
+    pi0_grid: np.ndarray,
+    n_candidates: int,
+    min_f_rot_sep: float = 0.02,
+    min_pi0_sep: float = 60.0,
+) -> List[Tuple[float, float, float, float]]:
+    """
+    Alpha-free period-spacing search: for equally spaced P_eq = Pi_0 (n + alpha) the
+    phases exp(2 pi i P_eq / Pi_0) of the seed modes cluster (mean resultant length
+    R -> 1). Returns the best separated (R, f_rot, Pi_0, alpha) grid maxima.
+    """
+    n_f, n_p = len(f_rot_grid), len(pi0_grid)
+    resultant = np.zeros((n_f, n_p))
+    alpha_map = np.zeros((n_f, n_p))
+
+    chunk = max(1, int(2.0e6 // (len(seed_freq) * n_p)))
+    for lo in range(0, n_f, chunk):
+        fr = f_rot_grid[lo:lo + chunk]
+        peq = _p_eq(seed_freq[None, :], fr[:, None], k, m, tar_eval)
+        w = seed_weight[None, :] * np.isfinite(peq)
+        peq = np.nan_to_num(peq)
+        z = np.sum(w[:, :, None] * np.exp(2j * np.pi * peq[:, :, None] / pi0_grid[None, None, :]), axis=1)
+        w_sum = w.sum(axis=1)
+        enough = w_sum >= 0.8 * seed_weight.sum()
+        r = np.abs(z) / np.maximum(w_sum, 1e-12)[:, None]
+        r[~enough] = 0.0
+        resultant[lo:lo + chunk] = r
+        alpha_map[lo:lo + chunk] = (np.angle(z) / (2 * np.pi)) % 1.0
+
+    order = np.argsort(resultant, axis=None)[::-1]
+    picked: List[Tuple[float, float, float, float]] = []
+    for flat in order[: 20000]:
+        i, j = np.unravel_index(flat, resultant.shape)
+        if resultant[i, j] <= 0:
+            break
+        fr, p0 = f_rot_grid[i], pi0_grid[j]
+        if any(abs(fr - c[1]) < min_f_rot_sep and abs(p0 - c[2]) < min_pi0_sep for c in picked):
+            continue
+        picked.append((float(resultant[i, j]), float(fr), float(p0), float(alpha_map[i, j])))
+        if len(picked) >= n_candidates:
+            break
+    return picked
+
+
+def _largest_cluster(sel: Dict[int, int], max_gap: int) -> Dict[int, int]:
+    """Keep the run of matched orders (gaps of at most ``max_gap`` missing orders) with most members."""
+    if not sel:
+        return sel
+    ns = sorted(sel)
+    runs, cur = [], [ns[0]]
+    for a, b in zip(ns[:-1], ns[1:]):
+        if b - a - 1 > max_gap:
+            runs.append(cur)
+            cur = []
+        cur.append(b)
+    runs.append(cur)
+    return {n: sel[n] for n in max(runs, key=len)}
+
+
+def _track_ladder(
+    peq: np.ndarray,
+    sigma_peq: np.ndarray,
+    pi0: float,
+    alpha: float,
+    init_idx: Sequence[int],
+    tol_init: float = 0.04,
+    tol_final: float = 0.012,
+    n_iter: int = 8,
+    grow: int = 2,
+    max_gap: int = 3,
+) -> Dict[int, int]:
+    """
+    Grow a ladder from the ``init_idx`` seed peaks in period space.
+
+    Each peak gets an order n = round(P_eq / Pi_0 - alpha) and a deviation delta from the
+    straight ladder. Real patterns are smooth (mode trapping gives slowly varying dips),
+    so a low-order polynomial delta(n) is fitted to the current matches and the tolerance
+    around it is tightened from ``tol_init`` to ``tol_final`` (fractions of Pi_0) while the
+    order range grows by ``grow`` orders per side and iteration. Returns {n: peak index}.
+    """
+    valid = np.where(np.isfinite(peq))[0]
+    n_real = peq[valid] / pi0 - alpha
+    n_near = np.rint(n_real).astype(int)
+    delta = (n_real - n_near) * pi0
+    sigma = sigma_peq[valid]
+
+    def best_per_order(mask: np.ndarray, dev: np.ndarray) -> Dict[int, int]:
+        chosen: Dict[int, Tuple[float, int]] = {}
+        for j in np.where(mask)[0]:
+            n = int(n_near[j])
+            if n not in chosen or dev[j] < chosen[n][0]:
+                chosen[n] = (dev[j], j)
+        return {n: j for n, (_, j) in chosen.items()}
+
+    init_set = set(int(i) for i in init_idx)
+    is_init = np.array([int(i) in init_set for i in valid])
+    sel = best_per_order(is_init & (np.abs(delta) <= tol_init * pi0), np.abs(delta))
+    if len(sel) < 3:
+        return {}
+
+    for it in range(n_iter):
+        tol = tol_init * (tol_final / tol_init) ** (it / max(n_iter - 1, 1))
+        ns = np.array(sorted(sel))
+        ds = delta[[sel[n] for n in ns]]
+        deg = int(np.clip(len(ns) // 3, 1, 6))
+        n_c = ns.mean()
+        coef = np.polyfit(ns - n_c, ds, min(deg, len(ns) - 2))
+        n_lo, n_hi = ns.min(), ns.max()
+
+        # straight-line extension of the fitted curve outside the matched range
+        n_clip = np.clip(n_near, n_lo, n_hi)
+        curve = np.polyval(coef, n_clip - n_c)
+        slope_lo = np.polyval(np.polyder(coef), n_lo - n_c) if len(coef) > 1 else 0.0
+        slope_hi = np.polyval(np.polyder(coef), n_hi - n_c) if len(coef) > 1 else 0.0
+        curve = curve + np.where(n_near < n_lo, 0.5 * slope_lo * (n_near - n_lo), 0.0)
+        curve = curve + np.where(n_near > n_hi, 0.5 * slope_hi * (n_near - n_hi), 0.0)
+
+        dev = np.abs(delta - curve)
+        tol_i = np.maximum(tol * pi0, 3.0 * sigma)
+        in_range = (n_near >= n_lo - grow) & (n_near <= n_hi + grow)
+        new = _largest_cluster(best_per_order(in_range & (dev <= tol_i), dev), max_gap)
+        if len(new) < 3:
+            break
+        sel = new
+
+    return {n: int(valid[j]) for n, j in sel.items()}
+
+
+def _polish_solution(
+    freq: np.ndarray,
+    idx: np.ndarray,
+    n: np.ndarray,
+    f_rot0: float,
+    k: int,
+    m: int,
+    tar_eval,
+    f_rot_halfwidth: float = 0.05,
+) -> Tuple[float, float, float, float]:
+    """Fit f_rot, Pi_0, alpha to the matched modes (straight-ladder fit in P_eq)."""
+    def fit(f_rot: float) -> Tuple[float, float, float, float]:
+        peq = _p_eq(freq[idx], f_rot, k, m, tar_eval)
+        if not np.all(np.isfinite(peq)):
+            return np.inf, np.nan, np.nan, np.nan
+        slope, icpt = np.polyfit(n, peq, 1)
+        rms = float(np.sqrt(np.mean((peq - (icpt + slope * n)) ** 2)))
+        return rms, f_rot, float(slope), float(icpt)
+
+    lo = max(1e-3, f_rot0 - f_rot_halfwidth)
+    hi = f_rot0 + f_rot_halfwidth
+    def objective(x: float) -> float:
+        rms = fit(x)[0]
+        return rms if np.isfinite(rms) else 1e12
+
+    res = minimize_scalar(objective, bounds=(lo, hi), method="bounded", options={"xatol": 1e-5})
+    rms, f_rot, pi0, icpt = fit(float(res.x))
+    if not np.isfinite(rms):
+        rms, f_rot, pi0, icpt = fit(f_rot0)
+    alpha = float((icpt / pi0) % 1.0)
+    return f_rot, pi0, alpha, rms
+
+
+def _ladder_score(
+    n_matched: Dict[int, int],
+    peq: np.ndarray,
+    pi0: float,
+    alpha: float,
+    tol_final: float,
+    weights: np.ndarray,
+    detect_prob: float = 0.85,
+) -> float:
+    """
+    Log-likelihood ratio of "pattern" vs "chance alignment": every matched order
+    contributes ln(q / p), every empty order between the first and last match
+    ln((1 - q) / (1 - p)), where p is the probability that an unrelated peak falls inside
+    the tolerance window of an order (from the local density of peaks in P_eq).
+    """
+    n_all = np.array(sorted(n_matched))
+    n_lo, n_hi = n_all.min(), n_all.max()
+    n_real = peq / pi0 - alpha
+    ok = np.isfinite(n_real)
+    in_range = ok & (n_real >= n_lo - 0.5) & (n_real <= n_hi + 0.5)
+    density = max(in_range.sum() / (n_hi - n_lo + 1.0), 1.0)
+    p_chance = float(np.clip(density * 2.0 * tol_final, 1e-3, 0.5))
+
+    llr = 0.0
+    for n in range(int(n_lo), int(n_hi) + 1):
+        if n in n_matched:
+            llr += weights[n_matched[n]] * np.log(detect_prob / p_chance)
+        else:
+            llr += np.log((1.0 - detect_prob) / (1.0 - p_chance))
+    return float(llr)
+
+
+def _predict_ladder(
+    f_rot: float, pi0: float, alpha: float, n_values: Sequence[int], k: int, m: int, tar_eval
+) -> Dict[int, float]:
+    """Predicted f_in for each order, by interpolating the monotonic P_eq(f_in) relation."""
+    f_start = m * f_rot if k >= 0 else 0.0
+    f_grid = f_start + np.geomspace(0.02, 15.0, 6000)
+    peq = _p_eq(f_grid, f_rot, k, m, tar_eval)
+    ok = np.isfinite(peq)
+    f_ok, p_ok = f_grid[ok], peq[ok]
+    if len(f_ok) < 2:
+        return {}
+    order = np.argsort(p_ok)
+    ladder: Dict[int, float] = {}
+    for n in n_values:
+        target = pi0 * (n + alpha)
+        if p_ok[order[0]] <= target <= p_ok[order[-1]]:
+            ladder[int(n)] = float(np.interp(target, p_ok[order], f_ok[order]))
+    return ladder
+
+
+def _jaccard(a: Sequence[int], b: Sequence[int]) -> float:
+    sa, sb = set(a), set(b)
+    return len(sa & sb) / max(len(sa | sb), 1)
+
+
+def find_period_spacing_patterns(
+    peaks: PeakList,
+    tar_eval: GyreTarEvaluator,
+    k: int = 0,
+    m: int = 1,
+    period_window: float = 0.1,
+    n_centres: int = 3,
+    n_seed_peaks: int = 12,
+    pi0_bounds: Tuple[float, float] = (2000.0, 6000.0),
+    f_rot_bounds: Optional[Tuple[float, float]] = None,
+    f_rot_step: float = 0.002,
+    pi0_step: float = 2.0,
+    n_grid_candidates: int = 60,
+    tol_final: float = 0.012,
+    min_modes: int = 5,
+    freq_match_tol: float = 0.005,
+    top_k_results: int = 5,
+) -> List[PatternCandidate]:
+    """
+    Find (f_rot, Pi_0, alpha) ladders P_eq = Pi_0 (n + alpha) in the peak list.
+
+    1. Seeds: for each of the ``n_centres`` strongest clean peaks, the strongest
+       ``n_seed_peaks`` peaks within +/- ``period_window`` [d] of its period.
+    2. A (f_rot, Pi_0) grid with phase-coherence (Rayleigh) statistic on the seeds
+       proposes candidates.
+    3. Each candidate is grown over the whole peak list in period space (smooth
+       deviations from the straight ladder allowed, tolerance tightened to
+       ``tol_final`` * Pi_0), polished by fitting f_rot, Pi_0, alpha, and scored by a
+       log-likelihood ratio against chance alignment.
+
+    ``freq_match_tol`` is only used for flagging combination frequencies.
+    """
+    flag_combinations_and_harmonics(peaks, tol=freq_match_tol)
+
+    clean_idx = np.where(~peaks.is_comb_or_harm)[0]
+    if len(clean_idx) < 3:
+        clean_idx = np.arange(len(peaks.freq))
+    if len(clean_idx) < 3:
+        return []
+
+    freq = peaks.freq
+    period = 1.0 / freq
+    weights = np.where(peaks.is_comb_or_harm, 0.5, 1.0)
+    sigma_f = peaks.freq_err
+    centres = clean_idx[np.argsort(peaks.snr[clean_idx])[::-1][:n_centres]]
+    pi0_grid = np.arange(pi0_bounds[0], pi0_bounds[1] + pi0_step, pi0_step)
+
+    found: List[PatternCandidate] = []
+    for centre in centres:
+        in_window = clean_idx[np.abs(period[clean_idx] - period[centre]) <= period_window]
+        seeds = in_window[np.argsort(peaks.snr[in_window])[::-1][:n_seed_peaks]]
+        if len(seeds) < 4:
+            continue
+
+        f_hi = freq[seeds].min() / max(m, 1) * 0.999 if k >= 0 else 4.0
+        f_lo = 0.02
+        if f_rot_bounds is not None:
+            f_lo, f_hi = max(f_lo, f_rot_bounds[0]), min(f_hi, f_rot_bounds[1])
+        if f_hi <= f_lo:
+            continue
+        f_rot_grid = np.arange(f_lo, f_hi, f_rot_step)
+
+        grid = _rayleigh_candidates(
+            freq[seeds], np.log1p(peaks.snr[seeds]), tar_eval, k, m,
+            f_rot_grid, pi0_grid, n_grid_candidates,
+        )
+
+        for _, f_rot, pi0, alpha in grid:
+            cand = _refine_candidate(
+                peaks, tar_eval, k, m, f_rot, pi0, alpha, seeds, weights, sigma_f, tol_final, min_modes
+            )
+            if cand is None:
+                continue
+            overlapping = [c for c in found if _jaccard(cand.matched_indices, c.matched_indices) > 0.5]
+            if all(cand.score > c.score for c in overlapping):
+                found = [c for c in found if c not in overlapping] + [cand]
+
+    found.sort(key=lambda c: c.score, reverse=True)
+    return found[:top_k_results]
+
+
+def _refine_candidate(
+    peaks: PeakList,
+    tar_eval,
+    k: int,
+    m: int,
+    f_rot: float,
+    pi0: float,
+    alpha: float,
+    seeds: np.ndarray,
+    weights: np.ndarray,
+    sigma_f: np.ndarray,
+    tol_final: float,
+    min_modes: int,
+) -> Optional[PatternCandidate]:
+    """Grow, polish and score one (f_rot, Pi_0, alpha) proposal; None if it does not hold up."""
+    freq = peaks.freq
+    init = seeds
+    ladder: Dict[int, int] = {}
+
+    for _ in range(3):
+        peq = _p_eq(freq, f_rot, k, m, tar_eval)
+        with np.errstate(invalid="ignore"):
+            sigma_peq = peq * sigma_f / np.maximum(freq - m * f_rot, 1e-5)
+        ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final)
+        if len(ladder) < min_modes:
+            return None
+
+        ns = np.array(sorted(ladder))
+        idx = np.array([ladder[n] for n in ns])
+        f_rot_new, pi0_new, alpha_new, _ = _polish_solution(freq, idx, ns, f_rot, k, m, tar_eval)
+        converged = abs(f_rot_new - f_rot) < 1e-4 and abs(pi0_new - pi0) < 0.5
+        f_rot, pi0, alpha = f_rot_new, pi0_new, alpha_new
+        init = idx
+        if converged:
+            break
+
+    peq = _p_eq(freq, f_rot, k, m, tar_eval)
+    with np.errstate(invalid="ignore"):
+        sigma_peq = peq * sigma_f / np.maximum(freq - m * f_rot, 1e-5)
+    ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final)
+    if len(ladder) < min_modes:
+        return None
+
+    ns = np.array(sorted(ladder))
+    idx = np.array([ladder[n] for n in ns])
+    resid = peq[idx] - pi0 * (ns + alpha)
+    score = _ladder_score(ladder, peq, pi0, alpha, tol_final, weights)
+    if score <= 0:
+        return None
+
+    return PatternCandidate(
+        k=k,
+        m=m,
+        f_rot=float(f_rot),
+        pi_0=float(pi0),
+        alpha_g=float(alpha),
+        chi2_red=float(np.mean((resid / (tol_final * pi0)) ** 2)),
+        score=score,
+        matched_indices=idx.tolist(),
+        matched_n=ns.tolist(),
+        predicted_ladder=_predict_ladder(f_rot, pi0, alpha, range(ns.min() - 5, ns.max() + 6), k, m, tar_eval),
+    )
+
+
+def find_star_patterns(
+    peaks: PeakList,
+    tar_eval: GyreTarEvaluator,
+    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2)),
+    freq_match_tol: float = 0.005,
+    max_patterns_per_star: int = 2,
+) -> List[PatternCandidate]:
+    """
+    Search across prograde dipole (0, +1) and prograde quadrupole (0, +2) modes.
+    Pi_0 is shared by all degrees, so once a pattern is accepted, later modes are
+    searched only near its (f_rot, Pi_0) on the peaks it did not claim.
+    """
+    accepted: List[PatternCandidate] = []
+    claimed_indices: set = set()
+
+    for k, m in modes:
+        unclaimed = np.array([i for i in range(len(peaks.freq)) if i not in claimed_indices], dtype=int)
+        if len(unclaimed) < 3:
+            break
+
+        sub_peaks = PeakList(
+            freq=peaks.freq[unclaimed],
+            amp=peaks.amp[unclaimed],
+            snr=peaks.snr[unclaimed],
+            freq_err=peaks.freq_err[unclaimed],
+            amp_err=peaks.amp_err[unclaimed],
+            phase=peaks.phase[unclaimed],
+            phase_err=peaks.phase_err[unclaimed],
+            stopcrit=peaks.stopcrit[unclaimed],
+            f_orb=peaks.f_orb,
+            tic=peaks.tic,
+            star_id=peaks.star_id,
+        )
+
+        kwargs = {}
+        if accepted:
+            ref = accepted[0]
+            kwargs = dict(
+                f_rot_bounds=(ref.f_rot - 0.03, ref.f_rot + 0.03),
+                pi0_bounds=(0.95 * ref.pi_0, 1.05 * ref.pi_0),
+            )
+
+        cands = find_period_spacing_patterns(
+            sub_peaks, tar_eval, k=k, m=m, freq_match_tol=freq_match_tol, top_k_results=1, **kwargs
+        )
+        if cands:
+            best = cands[0]
+            best.matched_indices = [int(unclaimed[i]) for i in best.matched_indices]
+            claimed_indices.update(best.matched_indices)
+            accepted.append(best)
+
+        if len(accepted) >= max_patterns_per_star:
+            break
+
+    accepted.sort(key=lambda c: c.score, reverse=True)
+    return accepted
+
+
+# =============================================================================
+# 4. .amigo Exporter & Shared Metadata Summary
+# =============================================================================
+
+def export_amigo_file(
+    candidates: Union[PatternCandidate, Sequence[PatternCandidate]],
+    peaks: PeakList,
+    output_path: Union[str, Path],
+    period_unit: Literal["days", "seconds"] = "days",
+) -> Path:
+    """
+    Write matched pattern(s) to <output_path> with the exact AMiGO header and
+    asterisk delimiter, without any embedded metadata comments.
+    """
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cand_list = [candidates] if isinstance(candidates, PatternCandidate) else list(candidates)
+    scale = 1.0 if period_unit == "days" else 86400.0
+
+    lines: List[str] = [AMIGO_HEADER]
+    for cand in cand_list:
+        per_all = scale / peaks.freq[cand.matched_indices]
+        e_per_all = scale * peaks.freq_err[cand.matched_indices] / (peaks.freq[cand.matched_indices] ** 2)
+        ampl_all = peaks.amp[cand.matched_indices]
+        e_ampl_all = peaks.amp_err[cand.matched_indices]
+        phase_all = peaks.phase[cand.matched_indices]
+        e_phase_all = peaks.phase_err[cand.matched_indices]
+        stop_all = peaks.stopcrit[cand.matched_indices]
+
+        order = np.argsort(per_all)
+        for idx in order:
+            lines.append(
+                f"{per_all[idx]:15.10f} "
+                f"{e_per_all[idx]:15.10f} "
+                f"{ampl_all[idx]:14.6f} "
+                f"{e_ampl_all[idx]:14.6f} "
+                f"{phase_all[idx]:15.10f} "
+                f"{e_phase_all[idx]:15.10f} "
+                f"{stop_all[idx]:12.4f}"
+            )
+        lines.append(AMIGO_DELIMITER)
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+METADATA_COLUMNS = [
+    "tic",
+    "red_name",
+    "pattern_rank",
+    "k",
+    "m",
+    "f_rot_d_inv",
+    "pi_0_s",
+    "alpha_g",
+    "chi2_red",
+    "score",
+    "n_matched",
+    "matched_n",
+    "matched_freqs_d_inv",
+    "predicted_missing_freqs_d_inv",
+    "amigo_file",
+]
+
+
+def save_metadata_summary(
+    candidates: Union[PatternCandidate, Sequence[PatternCandidate]],
+    peaks: PeakList,
+    red_name: str,
+    amigo_path: Union[str, Path],
+    summary_csv_path: Union[str, Path],
+) -> Path:
+    """
+    Upsert pattern metadata for a star into a shared CSV file across all
+    analyzed stars in this reduction.
+    """
+    csv_path = Path(summary_csv_path)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cand_list = [candidates] if isinstance(candidates, PatternCandidate) else list(candidates)
+    tic_str = str(peaks.tic)
+
+    existing_rows: List[Dict[str, str]] = []
+    if csv_path.exists():
+        with csv_path.open("r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if not (row.get("tic") == tic_str and row.get("red_name") == red_name):
+                    existing_rows.append(row)
+
+    new_rows: List[Dict[str, object]] = []
+    for rank, cand in enumerate(cand_list, start=1):
+        n_min, n_max = min(cand.matched_n), max(cand.matched_n)
+        order = np.argsort(peaks.freq[cand.matched_indices])
+        sorted_idx = np.array(cand.matched_indices)[order]
+        sorted_n = np.array(cand.matched_n)[order]
+
+        missing_freqs = [
+            f"{cand.predicted_ladder[n]:.6f}"
+            for n in sorted(cand.predicted_ladder.keys())
+            if n_min < n < n_max and n not in cand.matched_n
+        ]
+
+        new_rows.append({
+            "tic": tic_str,
+            "red_name": red_name,
+            "pattern_rank": rank,
+            "k": cand.k,
+            "m": cand.m,
+            "f_rot_d_inv": f"{cand.f_rot:.6f}",
+            "pi_0_s": f"{cand.pi_0:.2f}",
+            "alpha_g": f"{cand.alpha_g:.4f}",
+            "chi2_red": f"{cand.chi2_red:.4f}",
+            "score": f"{cand.score:.4f}",
+            "n_matched": len(sorted_idx),
+            "matched_n": ";".join(str(int(n)) for n in sorted_n),
+            "matched_freqs_d_inv": ";".join(f"{peaks.freq[i]:.6f}" for i in sorted_idx),
+            "predicted_missing_freqs_d_inv": ";".join(missing_freqs),
+            "amigo_file": str(amigo_path),
+        })
+
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=METADATA_COLUMNS)
+        writer.writeheader()
+        writer.writerows(existing_rows)
+        writer.writerows(new_rows)
+
+    return csv_path
+
+
+# =============================================================================
+# 5. Diagnostic Plotting (Matplotlib Mathtext Safe)
+# =============================================================================
+
+def plot_pattern_diagnostics(
+    cand: PatternCandidate,
+    peaks: PeakList,
+    tar_eval: GyreTarEvaluator,
+    glitch_frac: float = 0.05,
+    save_path: Optional[Union[str, Path]] = None,
+    show: bool = False,
+) -> plt.Figure:
+    """
+    Create a 3-panel diagnostic figure:
+      1. Top: Pre-whitened spectrum in period space (P_in [d]) with matched peaks
+         and predicted missing radial orders.
+      2. Bottom-left: Inertial period spacing (Delta P_in vs P_in) with TAR model.
+      3. Bottom-right: Centered non-rotating equivalent echelle diagram (P_eq mod Pi_0).
+    """
+    fig = plt.figure(figsize=(13, 8.5), constrained_layout=True)
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.0, 1.25])
+    ax_spec = fig.add_subplot(gs[0, :])
+    ax_dp = fig.add_subplot(gs[1, 0])
+    ax_ech = fig.add_subplot(gs[1, 1])
+
+    matched_set = set(cand.matched_indices)
+    n_by_idx = dict(zip(cand.matched_indices, cand.matched_n))
+    n_min, n_max = min(cand.matched_n), max(cand.matched_n)
+
+    # -------------------------------------------------------------------------
+    # Panel 1: Pre-whitened Stick Spectrum in Period Space (P_in [d])
+    # -------------------------------------------------------------------------
+    p_all = 1.0 / peaks.freq
+    p_rot = 1.0 / cand.f_rot
+
+    unmatched_clean = [
+        i for i in range(len(peaks.freq))
+        if i not in matched_set and not peaks.is_comb_or_harm[i]
+    ]
+    comb_idx = [
+        i for i in range(len(peaks.freq))
+        if i not in matched_set and peaks.is_comb_or_harm[i]
+    ]
+
+    if unmatched_clean:
+        ax_spec.vlines(
+            p_all[unmatched_clean], 0, peaks.amp[unmatched_clean],
+            color="0.72", lw=1.1, label="Other peaks"
+        )
+    if comb_idx:
+        ax_spec.vlines(
+            p_all[comb_idx], 0, peaks.amp[comb_idx],
+            color="0.80", ls=":", lw=1.0
+        )
+        ax_spec.scatter(
+            p_all[comb_idx], peaks.amp[comb_idx],
+            marker="x", s=28, color="0.50", label="Combination / harmonic"
+        )
+
+    m_idx = np.array(sorted(cand.matched_indices, key=lambda i: p_all[i]))
+    ax_spec.vlines(
+        p_all[m_idx], 0, peaks.amp[m_idx],
+        color="tab:blue", lw=2.0, label="Matched pattern modes"
+    )
+    ax_spec.scatter(p_all[m_idx], peaks.amp[m_idx], color="tab:blue", s=36, zorder=4)
+
+    for idx in m_idx:
+        ax_spec.annotate(
+            f"n={n_by_idx[idx]}",
+            (p_all[idx], peaks.amp[idx]),
+            textcoords="offset points",
+            xytext=(0, 5),
+            ha="center",
+            fontsize=8,
+            color="tab:blue",
+        )
+
+    # Overlay predicted missing radial orders in period space
+    missing_periods = [
+        1.0 / f for n, f in cand.predicted_ladder.items()
+        if (n_min - 1) <= n <= (n_max + 1) and n not in cand.matched_n and f > 0
+    ]
+
+    # Frame period window around the pattern (+ P_rot if within 2.5x of pattern max)
+    interest_p = list(p_all[m_idx]) + missing_periods
+    if p_rot <= 2.5 * max(interest_p):
+        interest_p.append(p_rot)
+    p_lo, p_hi = min(interest_p), max(interest_p)
+    p_span = max(p_hi - p_lo, 0.05)
+    xlim_lo = max(0.0, p_lo - 0.18 * p_span)
+    xlim_hi = p_hi + 0.18 * p_span
+    ax_spec.set_xlim(xlim_lo, xlim_hi)
+
+    in_view = (p_all >= xlim_lo) & (p_all <= xlim_hi)
+    ymax = float(np.max(peaks.amp[in_view])) if np.any(in_view) else float(np.max(peaks.amp))
+
+    if missing_periods:
+        ax_spec.vlines(
+            missing_periods, 0, ymax * 0.45,
+            color="tab:red", ls="--", lw=1.1, alpha=0.8,
+            label="Predicted missing orders"
+        )
+
+    ax_spec.axvline(
+        p_rot, color="tab:green", ls="-.", lw=1.2, alpha=0.85,
+        label=f"$P_{{rot}} = {p_rot:.4f}\\ \\mathrm{{d}}$"
+    )
+    ax_spec.set_ylim(0, ymax * 1.18)
+    ax_spec.set_xlabel("Inertial Period $P_{\\mathrm{in}}$ [$\\mathrm{d}$]")
+    ax_spec.set_ylabel("Amplitude")
+    ax_spec.set_title(
+        f"{peaks.star_id}  |  $(k={cand.k},\\ m={cand.m:+d})$  |  "
+        f"$f_{{\\mathrm{{rot}}}} = {cand.f_rot:.4f}\\ \\mathrm{{d}}^{{-1}}$ "
+        f"($P_{{\\mathrm{{rot}}}} = {p_rot:.4f}\\ \\mathrm{{d}}$), "
+        f"$\\Pi_0 = {cand.pi_0:.1f}\\ \\mathrm{{s}}$, $\\chi^2_{{\\mathrm{{red}}}} = {cand.chi2_red:.2f}$",
+        fontsize=11,
+        fontweight="bold",
+    )
+    ax_spec.legend(loc="upper right", ncol=3, fontsize=8.5, frameon=True)
+
+    # -------------------------------------------------------------------------
+    # Panel 2: Observed Inertial Period Spacing (Delta P_in vs P_in)
+    # -------------------------------------------------------------------------
+    ladder_ns = sorted(cand.predicted_ladder.keys())
+    ladder_pin_d = np.array([1.0 / cand.predicted_ladder[n] for n in ladder_ns])
+    sort_p = np.argsort(ladder_pin_d)
+    ladder_pin_d = ladder_pin_d[sort_p]
+    dp_model_s = np.diff(ladder_pin_d) * 86400.0
+    ax_dp.plot(
+        ladder_pin_d[:-1], dp_model_s,
+        color="tab:orange", lw=1.8, label="TAR asymptotic model ($\\Delta n = 1$)"
+    )
+
+    p_obs_d = p_all[m_idx]
+    p_obs_err_s = 86400.0 * peaks.freq_err[m_idx] / (peaks.freq[m_idx] ** 2)
+    n_obs = np.array([n_by_idx[i] for i in m_idx])
+
+    consec_x, consec_y, consec_err = [], [], []
+    gapped_x, gapped_y, gapped_err, gapped_dn = [], [], [], []
+
+    for j in range(len(p_obs_d) - 1):
+        dn = int(n_obs[j + 1] - n_obs[j])
+        if dn <= 0:
+            continue
+        dp_norm = (p_obs_d[j + 1] - p_obs_d[j]) * 86400.0 / dn
+        dp_err = np.sqrt(p_obs_err_s[j] ** 2 + p_obs_err_s[j + 1] ** 2) / dn
+        if dn == 1:
+            consec_x.append(p_obs_d[j])
+            consec_y.append(dp_norm)
+            consec_err.append(dp_err)
+        else:
+            gapped_x.append(p_obs_d[j])
+            gapped_y.append(dp_norm)
+            gapped_err.append(dp_err)
+            gapped_dn.append(dn)
+
+    if consec_x:
+        ax_dp.errorbar(
+            consec_x, consec_y, yerr=consec_err,
+            fmt="o", color="tab:blue", capsize=3, label="Observed ($\\Delta n = 1$)"
+        )
+    if gapped_x:
+        ax_dp.errorbar(
+            gapped_x, gapped_y, yerr=gapped_err,
+            fmt="o", mfc="white", mec="tab:blue", ecolor="tab:blue",
+            capsize=3, label="Observed ($\\Delta P / \\Delta n$, gapped)"
+        )
+        for gx, gy, gdn in zip(gapped_x, gapped_y, gapped_dn):
+            ax_dp.annotate(
+                f"$\\Delta n={gdn}$", (gx, gy),
+                textcoords="offset points", xytext=(4, 5),
+                fontsize=8, color="tab:blue"
+            )
+
+    pad_p = 0.08 * max(p_obs_d[-1] - p_obs_d[0], 0.05)
+    ax_dp.set_xlim(p_obs_d[0] - pad_p, p_obs_d[-1] + pad_p)
+    ax_dp.set_xlabel("Inertial Period $P_{\\mathrm{in}}$ [$\\mathrm{d}$]")
+    ax_dp.set_ylabel("Inertial Period Spacing $\\Delta P_{\\mathrm{in}} / \\Delta n$ [s]")
+    ax_dp.set_title("Tilted Period Spacing Pattern")
+    ax_dp.grid(True, alpha=0.25)
+    ax_dp.legend(loc="best", fontsize=8.5)
+
+    # -------------------------------------------------------------------------
+    # Panel 3: Centered Non-Rotating Equivalent Échelle Diagram
+    # -------------------------------------------------------------------------
+    f_co_all, s_all = _f_co_and_s(peaks.freq, cand.f_rot, cand.k, cand.m)
+    valid_all = np.isfinite(s_all) & (s_all > 0)
+    lam_all = np.full_like(s_all, np.nan)
+    lam_all[valid_all] = tar_eval(cand.k, cand.m, s_all[valid_all])
+    good = valid_all & np.isfinite(lam_all) & (lam_all > 0)
+
+    peq_all = np.full_like(peaks.freq, np.nan)
+    peq_err_all = np.full_like(peaks.freq, np.nan)
+    peq_all[good] = (86400.0 / f_co_all[good]) * np.sqrt(lam_all[good])
+    peq_err_all[good] = peq_all[good] * (peaks.freq_err[good] / f_co_all[good])
+
+    phase_centered = ((peq_all / cand.pi_0 - cand.alpha_g + 0.5) % 1.0) - 0.5
+    order_y = peq_all / cand.pi_0
+
+    ax_ech.axvspan(
+        -glitch_frac, glitch_frac,
+        color="tab:orange", alpha=0.15,
+        label=f"$\\pm {int(glitch_frac*100)}$% glitch band"
+    )
+    ax_ech.axvline(
+        0.0, color="tab:orange", ls="--", lw=1.5,
+        label=f"Ridge ($\\alpha_g = {cand.alpha_g:.2f}$)"
+    )
+
+    bg_mask = good & np.array([i not in matched_set for i in range(len(peaks.freq))])
+    if np.any(bg_mask):
+        ax_ech.scatter(
+            phase_centered[bg_mask], order_y[bg_mask],
+            s=22, color="0.65", alpha=0.75, label="Unmatched peaks"
+        )
+
+    m_mask = np.zeros(len(peaks.freq), dtype=bool)
+    m_mask[m_idx] = True
+    m_good = m_mask & good
+    ax_ech.errorbar(
+        phase_centered[m_good],
+        order_y[m_good],
+        xerr=peq_err_all[m_good] / cand.pi_0,
+        fmt="o",
+        color="tab:blue",
+        capsize=2.5,
+        zorder=4,
+        label="Matched pattern modes",
+    )
+
+    missing_ns = [
+        n for n in cand.predicted_ladder
+        if n_min <= n <= n_max and n not in cand.matched_n
+    ]
+    if missing_ns:
+        ax_ech.scatter(
+            np.zeros(len(missing_ns)),
+            np.array(missing_ns) + cand.alpha_g,
+            marker="D",
+            s=36,
+            facecolors="white",
+            edgecolors="tab:red",
+            zorder=5,
+            label="Predicted missing orders",
+        )
+
+    ax_ech.set_xlim(-0.5, 0.5)
+    ax_ech.set_ylim(n_min - 1.5, n_max + 2.5)
+    ax_ech.set_xlabel(
+        "Centered Equivalent Phase $(P_{\\mathrm{eq}} / \\Pi_0 - \\alpha_g)\\ \\mathrm{mod}\\ 1$"
+    )
+    ax_ech.set_ylabel("Non-Rotating Equivalent Order $P_{\\mathrm{eq}} / \\Pi_0$")
+    ax_ech.set_title("Stretched TAR Échelle Diagram (Non-Rotating Frame)")
+    ax_ech.grid(True, alpha=0.25)
+    ax_ech.legend(loc="upper right", fontsize=8.0)
+
+    if save_path is not None:
+        out_fig = Path(save_path)
+        out_fig.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_fig, dpi=180)
+
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+    return fig
+
+
+# =============================================================================
+# 6. Main Package Entry Point: run_pattern_finder(TIC, red_name, ...)
+# =============================================================================
+
+def run_pattern_finder(
+    TIC: TicInput,
+    red_name: str,
+    base_dir: Union[str, Path] = ".",
+    amigo_root_prefix: str = "amigo_good",
+    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2)),
+    min_snr: float = 3.0,
+    freq_match_tol: float = 0.005,
+    make_plots: bool = True,
+    gyre_path: Optional[str] = None,
+) -> Dict[int, List[PatternCandidate]]:
+    """
+    Package entry point matching your standardized directory workflow.
+
+    Parameters
+    ----------
+    TIC : int, float, or list-like of int/float
+        Single TIC ID or iterable of TIC IDs.
+    red_name : str
+        Reduction name (e.g., "test", "example").
+    base_dir : str or Path
+        Root directory containing STS/ and amigo_good_<red_name>/.
+    amigo_root_prefix : str
+        Prefix for the AMiGO output directory (default "amigo_good" ->
+        "amigo_good_<red_name>/TIC<tic>/TIC<tic>_spacings.amigo").
+    modes : sequence of (k, m) tuples
+        Geometries to search (default: prograde dipole (0, 1) and quadrupole (0, 2)).
+
+    Returns
+    -------
+    dict mapping tic (int) -> list of accepted PatternCandidate objects.
+    """
+    base_path = Path(base_dir)
+    amigo_root = base_path / f"{amigo_root_prefix}_{red_name}"
+    summary_csv = amigo_root / "all_stars_pattern_metadata.csv"
+
+    tar_eval = GyreTarEvaluator(gyre_path=gyre_path)
+    tic_list = _normalize_tics(TIC)
+    results_by_tic: Dict[int, List[PatternCandidate]] = {}
+
+    for tic in tic_list:
+        try:
+            sts_file = resolve_star_shadow_file(tic=tic, red_name=red_name, base_dir=base_path)
+            peaks = load_star_shadow(sts_file, tic=tic, min_snr=min_snr)
+        except Exception as exc:
+            print(f"[TIC {tic}] Skipping due to input error: {exc}")
+            results_by_tic[tic] = []
+            continue
+
+        patterns = find_star_patterns(
+            peaks=peaks,
+            tar_eval=tar_eval,
+            modes=modes,
+            freq_match_tol=freq_match_tol,
+        )
+        results_by_tic[tic] = patterns
+
+        if not patterns:
+            print(f"[TIC {tic}] No significant period-spacing pattern found.")
+            continue
+
+        star_out_dir = amigo_root / f"TIC{tic}"
+        amigo_file = star_out_dir / f"TIC{tic}_spacings.amigo"
+        export_amigo_file(patterns, peaks, amigo_file)
+        save_metadata_summary(patterns, peaks, red_name, amigo_file, summary_csv)
+
+        if make_plots:
+            for rank, cand in enumerate(patterns, start=1):
+                suffix = "_pattern_diag.png" if rank == 1 else f"_pattern_diag_rank{rank}.png"
+                plot_pattern_diagnostics(
+                    cand,
+                    peaks,
+                    tar_eval,
+                    save_path=star_out_dir / f"TIC{tic}{suffix}",
+                    show=False,
+                )
+
+        best = patterns[0]
+        print(
+            f"[TIC {tic}] Found {len(patterns)} pattern(s) -> {amigo_file} | "
+            f"Best: (k={best.k}, m={best.m:+d}), f_rot={best.f_rot:.4f} d^-1, "
+            f"Pi_0={best.pi_0:.1f} s ({len(best.matched_indices)} modes)"
+        )
+
+    return results_by_tic
