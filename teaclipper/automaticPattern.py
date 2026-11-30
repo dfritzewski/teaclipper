@@ -122,7 +122,7 @@ def load_star_shadow(
     f_orb = None
 
     if path.suffix.lower() in {".h5", ".hdf5"}:
-        with h5py.File(path, "r") as f:
+        with h5py.File(path, "r", locking=False) as f:
             def _get_dataset(candidates):
                 for key in candidates:
                     if key in f:
@@ -233,7 +233,7 @@ class GyreTarEvaluator:
         if not fname.exists():
             return None
 
-        with h5py.File(fname, "r") as f:
+        with h5py.File(fname, "r", locking=False) as f:
             vals = np.array(f["cf/f"], dtype=float)
             x_a = float(f["cf"].attrs["x_a"])
             x_b = float(f["cf"].attrs["x_b"])
@@ -409,6 +409,13 @@ def _rayleigh_candidates(
     return picked
 
 
+def _amp_factor(snr: np.ndarray, strength: float = 0.4, max_factor: float = 2.5) -> np.ndarray:
+    """Per-peak factor >= 1 that grows with ln(SNR / median SNR): strong peaks get a wider match
+    tolerance, more weight in the fits, and a lower chance probability in the score."""
+    ref = max(float(np.median(snr)), 1e-3)
+    return np.clip(1.0 + strength * np.log(np.maximum(snr, 1e-3) / ref), 1.0, max_factor)
+
+
 def _largest_cluster(sel: Dict[int, int], max_gap: int) -> Dict[int, int]:
     """Keep the run of matched orders (gaps of at most ``max_gap`` missing orders) with most members."""
     if not sel:
@@ -431,10 +438,12 @@ def _track_ladder(
     alpha: float,
     init_idx: Sequence[int],
     tol_init: float = 0.04,
-    tol_final: float = 0.012,
+    tol_final: float = 0.008,
     n_iter: int = 8,
     grow: int = 2,
     max_gap: int = 3,
+    amp_factor: Optional[np.ndarray] = None,
+    tol_gain: float = 0.3,
 ) -> Dict[int, int]:
     """
     Grow a ladder from the ``init_idx`` seed peaks in period space.
@@ -450,18 +459,21 @@ def _track_ladder(
     n_near = np.rint(n_real).astype(int)
     delta = (n_real - n_near) * pi0
     sigma = sigma_peq[valid]
+    g = np.ones(len(valid)) if amp_factor is None else amp_factor[valid]
+    g_tol = 1.0 + tol_gain * (g - 1.0)
 
     def best_per_order(mask: np.ndarray, dev: np.ndarray) -> Dict[int, int]:
         chosen: Dict[int, Tuple[float, int]] = {}
         for j in np.where(mask)[0]:
             n = int(n_near[j])
-            if n not in chosen or dev[j] < chosen[n][0]:
-                chosen[n] = (dev[j], j)
+            score = dev[j] / g[j]
+            if n not in chosen or score < chosen[n][0]:
+                chosen[n] = (score, j)
         return {n: j for n, (_, j) in chosen.items()}
 
     init_set = set(int(i) for i in init_idx)
     is_init = np.array([int(i) in init_set for i in valid])
-    sel = best_per_order(is_init & (np.abs(delta) <= tol_init * pi0), np.abs(delta))
+    sel = best_per_order(is_init & (np.abs(delta) <= tol_init * pi0 * g_tol), np.abs(delta))
     if len(sel) < 3:
         return {}
 
@@ -471,7 +483,7 @@ def _track_ladder(
         ds = delta[[sel[n] for n in ns]]
         deg = int(np.clip(len(ns) // 3, 1, 6))
         n_c = ns.mean()
-        coef = np.polyfit(ns - n_c, ds, min(deg, len(ns) - 2))
+        coef = np.polyfit(ns - n_c, ds, min(deg, len(ns) - 2), w=g[[sel[n] for n in ns]])
         n_lo, n_hi = ns.min(), ns.max()
 
         # straight-line extension of the fitted curve outside the matched range
@@ -483,7 +495,7 @@ def _track_ladder(
         curve = curve + np.where(n_near > n_hi, 0.5 * slope_hi * (n_near - n_hi), 0.0)
 
         dev = np.abs(delta - curve)
-        tol_i = np.maximum(tol * pi0, 3.0 * sigma)
+        tol_i = np.maximum(tol * pi0 * g_tol, 3.0 * sigma)
         in_range = (n_near >= n_lo - grow) & (n_near <= n_hi + grow)
         new = _largest_cluster(best_per_order(in_range & (dev <= tol_i), dev), max_gap)
         if len(new) < 3:
@@ -502,14 +514,16 @@ def _polish_solution(
     m: int,
     tar_eval,
     f_rot_halfwidth: float = 0.05,
+    w: Optional[np.ndarray] = None,
 ) -> Tuple[float, float, float, float]:
     """Fit f_rot, Pi_0, alpha to the matched modes (straight-ladder fit in P_eq)."""
     def fit(f_rot: float) -> Tuple[float, float, float, float]:
         peq = _p_eq(freq[idx], f_rot, k, m, tar_eval)
         if not np.all(np.isfinite(peq)):
             return np.inf, np.nan, np.nan, np.nan
-        slope, icpt = np.polyfit(n, peq, 1)
-        rms = float(np.sqrt(np.mean((peq - (icpt + slope * n)) ** 2)))
+        slope, icpt = np.polyfit(n, peq, 1, w=w)
+        wt = np.ones(len(n)) if w is None else w
+        rms = float(np.sqrt(np.average((peq - (icpt + slope * n)) ** 2, weights=wt**2)))
         return rms, f_rot, float(slope), float(icpt)
 
     lo = max(1e-3, f_rot0 - f_rot_halfwidth)
@@ -533,6 +547,8 @@ def _ladder_score(
     alpha: float,
     tol_final: float,
     weights: np.ndarray,
+    snr: Optional[np.ndarray] = None,
+    amp_factor: Optional[np.ndarray] = None,
     detect_prob: float = 0.85,
 ) -> float:
     """
@@ -550,9 +566,17 @@ def _ladder_score(
     p_chance = float(np.clip(density * 2.0 * tol_final, 1e-3, 0.5))
 
     llr = 0.0
+    span = n_hi - n_lo + 1.0
     for n in range(int(n_lo), int(n_hi) + 1):
         if n in n_matched:
-            llr += weights[n_matched[n]] * np.log(detect_prob / p_chance)
+            j = n_matched[n]
+            p_j = p_chance
+            if snr is not None:
+                # chance of an unrelated peak at least this strong inside this peak's tolerance window
+                dens_j = max((in_range & (snr >= snr[j])).sum() / span, 0.2)
+                g_j = 1.0 if amp_factor is None else amp_factor[j]
+                p_j = float(np.clip(dens_j * 2.0 * tol_final * g_j, 1e-3, 0.5))
+            llr += weights[j] * np.log(detect_prob / p_j)
         else:
             llr += np.log((1.0 - detect_prob) / (1.0 - p_chance))
     return float(llr)
@@ -591,15 +615,20 @@ def find_period_spacing_patterns(
     period_window: float = 0.1,
     n_centres: int = 3,
     n_seed_peaks: int = 12,
-    pi0_bounds: Tuple[float, float] = (2000.0, 6000.0),
+    pi0_bounds: Tuple[float, float] = (2500.0, 6000.0),
+    n_max: int = 60,
+    max_span: int = 50,
+    min_fill: float = 0.3,
     f_rot_bounds: Optional[Tuple[float, float]] = None,
     f_rot_step: float = 0.002,
     pi0_step: float = 2.0,
     n_grid_candidates: int = 60,
-    tol_final: float = 0.012,
+    tol_final: float = 0.008,
     min_modes: int = 5,
     freq_match_tol: float = 0.005,
     top_k_results: int = 5,
+    use_frot_prior: bool = True,
+    prior_nsigma: float = 2.0,
 ) -> List[PatternCandidate]:
     """
     Find (f_rot, Pi_0, alpha) ladders P_eq = Pi_0 (n + alpha) in the peak list.
@@ -612,6 +641,16 @@ def find_period_spacing_patterns(
        deviations from the straight ladder allowed, tolerance tightened to
        ``tol_final`` * Pi_0), polished by fitting f_rot, Pi_0, alpha, and scored by a
        log-likelihood ratio against chance alignment.
+
+    For prograde dipole modes (k=0, m=1) with a centre frequency above 1 d^-1, f_rot is first
+    restricted to the empirical relation of Aerts et al. (2025, Eq. 4),
+    f_rot = 0.836 f_dom - 0.272 d^-1, widened by ``prior_nsigma`` times its asymmetric scatter
+    (-0.302/+0.186 d^-1, all geometries). If that finds nothing, the full range is searched.
+    Explicit ``f_rot_bounds`` override the prior.
+
+    Physical limits: Pi_0 within ``pi0_bounds``, radial order at most ``n_max``, span of at most
+    ``max_span`` orders, and at least ``min_fill`` of the orders between first and last match
+    must be matched. Strong peaks get a wider tolerance and a lower chance probability.
 
     ``freq_match_tol`` is only used for flagging combination frequencies.
     """
@@ -639,6 +678,10 @@ def find_period_spacing_patterns(
 
         f_hi = freq[seeds].min() / max(m, 1) * 0.999 if k >= 0 else 4.0
         f_lo = 0.02
+        if use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1) and freq[centre] > 1.0:
+            f_mid = 0.836 * freq[centre] - 0.272
+            f_lo = max(f_lo, f_mid - prior_nsigma * 0.302)
+            f_hi = min(f_hi, f_mid + prior_nsigma * 0.186)
         if f_rot_bounds is not None:
             f_lo, f_hi = max(f_lo, f_rot_bounds[0]), min(f_hi, f_rot_bounds[1])
         if f_hi <= f_lo:
@@ -652,13 +695,23 @@ def find_period_spacing_patterns(
 
         for _, f_rot, pi0, alpha in grid:
             cand = _refine_candidate(
-                peaks, tar_eval, k, m, f_rot, pi0, alpha, seeds, weights, sigma_f, tol_final, min_modes
+                peaks, tar_eval, k, m, f_rot, pi0, alpha, seeds, weights, sigma_f, tol_final, min_modes,
+                (0.9 * pi0_bounds[0], 1.1 * pi0_bounds[1]), n_max, max_span, min_fill,
             )
             if cand is None:
                 continue
             overlapping = [c for c in found if _jaccard(cand.matched_indices, c.matched_indices) > 0.5]
             if all(cand.score > c.score for c in overlapping):
                 found = [c for c in found if c not in overlapping] + [cand]
+
+    if not found and use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1):
+        return find_period_spacing_patterns(
+            peaks, tar_eval, k=k, m=m, period_window=period_window, n_centres=n_centres,
+            n_seed_peaks=n_seed_peaks, pi0_bounds=pi0_bounds, n_max=n_max, max_span=max_span,
+            min_fill=min_fill, f_rot_bounds=f_rot_bounds, f_rot_step=f_rot_step, pi0_step=pi0_step,
+            n_grid_candidates=n_grid_candidates, tol_final=tol_final, min_modes=min_modes,
+            freq_match_tol=freq_match_tol, top_k_results=top_k_results, use_frot_prior=False,
+        )
 
     found.sort(key=lambda c: c.score, reverse=True)
     return found[:top_k_results]
@@ -677,23 +730,28 @@ def _refine_candidate(
     sigma_f: np.ndarray,
     tol_final: float,
     min_modes: int,
+    pi0_bounds: Tuple[float, float] = (0.0, np.inf),
+    n_max: int = 1000,
+    max_span: int = 1000,
+    min_fill: float = 0.0,
 ) -> Optional[PatternCandidate]:
     """Grow, polish and score one (f_rot, Pi_0, alpha) proposal; None if it does not hold up."""
     freq = peaks.freq
     init = seeds
     ladder: Dict[int, int] = {}
+    amp_f = _amp_factor(peaks.snr)
 
     for _ in range(3):
         peq = _p_eq(freq, f_rot, k, m, tar_eval)
         with np.errstate(invalid="ignore"):
             sigma_peq = peq * sigma_f / np.maximum(freq - m * f_rot, 1e-5)
-        ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final)
+        ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f)
         if len(ladder) < min_modes:
             return None
 
         ns = np.array(sorted(ladder))
         idx = np.array([ladder[n] for n in ns])
-        f_rot_new, pi0_new, alpha_new, _ = _polish_solution(freq, idx, ns, f_rot, k, m, tar_eval)
+        f_rot_new, pi0_new, alpha_new, _ = _polish_solution(freq, idx, ns, f_rot, k, m, tar_eval, w=amp_f[idx])
         converged = abs(f_rot_new - f_rot) < 1e-4 and abs(pi0_new - pi0) < 0.5
         f_rot, pi0, alpha = f_rot_new, pi0_new, alpha_new
         init = idx
@@ -703,14 +761,18 @@ def _refine_candidate(
     peq = _p_eq(freq, f_rot, k, m, tar_eval)
     with np.errstate(invalid="ignore"):
         sigma_peq = peq * sigma_f / np.maximum(freq - m * f_rot, 1e-5)
-    ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final)
+    ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f)
     if len(ladder) < min_modes:
         return None
 
     ns = np.array(sorted(ladder))
     idx = np.array([ladder[n] for n in ns])
     resid = peq[idx] - pi0 * (ns + alpha)
-    score = _ladder_score(ladder, peq, pi0, alpha, tol_final, weights)
+    if not (pi0_bounds[0] <= pi0 <= pi0_bounds[1]) or ns.max() > n_max or ns.max() - ns.min() + 1 > max_span:
+        return None
+    if len(ns) < min_fill * (ns.max() - ns.min() + 1):
+        return None
+    score = _ladder_score(ladder, peq, pi0, alpha, tol_final, weights, snr=peaks.snr, amp_factor=amp_f)
     if score <= 0:
         return None
 
