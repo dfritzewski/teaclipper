@@ -122,7 +122,7 @@ def load_star_shadow(
     f_orb = None
 
     if path.suffix.lower() in {".h5", ".hdf5"}:
-        with h5py.File(path, "r") as f:
+        with h5py.File(path, "r", locking=False) as f:
             def _get_dataset(candidates):
                 for key in candidates:
                     if key in f:
@@ -233,7 +233,7 @@ class GyreTarEvaluator:
         if not fname.exists():
             return None
 
-        with h5py.File(fname, "r") as f:
+        with h5py.File(fname, "r", locking=False) as f:
             vals = np.array(f["cf/f"], dtype=float)
             x_a = float(f["cf"].attrs["x_a"])
             x_b = float(f["cf"].attrs["x_b"])
