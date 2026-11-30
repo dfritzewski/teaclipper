@@ -122,7 +122,7 @@ def load_star_shadow(
     f_orb = None
 
     if path.suffix.lower() in {".h5", ".hdf5"}:
-        with h5py.File(path, "r") as f:
+        with h5py.File(path, "r", locking=False) as f:
             def _get_dataset(candidates):
                 for key in candidates:
                     if key in f:
@@ -233,7 +233,7 @@ class GyreTarEvaluator:
         if not fname.exists():
             return None
 
-        with h5py.File(fname, "r") as f:
+        with h5py.File(fname, "r", locking=False) as f:
             vals = np.array(f["cf/f"], dtype=float)
             x_a = float(f["cf"].attrs["x_a"])
             x_b = float(f["cf"].attrs["x_b"])
@@ -431,7 +431,7 @@ def _track_ladder(
     alpha: float,
     init_idx: Sequence[int],
     tol_init: float = 0.04,
-    tol_final: float = 0.012,
+    tol_final: float = 0.008,
     n_iter: int = 8,
     grow: int = 2,
     max_gap: int = 3,
@@ -596,10 +596,12 @@ def find_period_spacing_patterns(
     f_rot_step: float = 0.002,
     pi0_step: float = 2.0,
     n_grid_candidates: int = 60,
-    tol_final: float = 0.012,
+    tol_final: float = 0.008,
     min_modes: int = 5,
     freq_match_tol: float = 0.005,
     top_k_results: int = 5,
+    use_frot_prior: bool = True,
+    prior_nsigma: float = 2.0,
 ) -> List[PatternCandidate]:
     """
     Find (f_rot, Pi_0, alpha) ladders P_eq = Pi_0 (n + alpha) in the peak list.
@@ -612,6 +614,12 @@ def find_period_spacing_patterns(
        deviations from the straight ladder allowed, tolerance tightened to
        ``tol_final`` * Pi_0), polished by fitting f_rot, Pi_0, alpha, and scored by a
        log-likelihood ratio against chance alignment.
+
+    For prograde dipole modes (k=0, m=1) with a centre frequency above 1 d^-1, f_rot is first
+    restricted to the empirical relation of Aerts et al. (2025, Eq. 4),
+    f_rot = 0.836 f_dom - 0.272 d^-1, widened by ``prior_nsigma`` times its asymmetric scatter
+    (-0.302/+0.186 d^-1, all geometries). If that finds nothing, the full range is searched.
+    Explicit ``f_rot_bounds`` override the prior.
 
     ``freq_match_tol`` is only used for flagging combination frequencies.
     """
@@ -639,6 +647,10 @@ def find_period_spacing_patterns(
 
         f_hi = freq[seeds].min() / max(m, 1) * 0.999 if k >= 0 else 4.0
         f_lo = 0.02
+        if use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1) and freq[centre] > 1.0:
+            f_mid = 0.836 * freq[centre] - 0.272
+            f_lo = max(f_lo, f_mid - prior_nsigma * 0.302)
+            f_hi = min(f_hi, f_mid + prior_nsigma * 0.186)
         if f_rot_bounds is not None:
             f_lo, f_hi = max(f_lo, f_rot_bounds[0]), min(f_hi, f_rot_bounds[1])
         if f_hi <= f_lo:
@@ -659,6 +671,13 @@ def find_period_spacing_patterns(
             overlapping = [c for c in found if _jaccard(cand.matched_indices, c.matched_indices) > 0.5]
             if all(cand.score > c.score for c in overlapping):
                 found = [c for c in found if c not in overlapping] + [cand]
+
+    if not found and use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1):
+        return find_period_spacing_patterns(
+            peaks, tar_eval, k, m, period_window, n_centres, n_seed_peaks, pi0_bounds, f_rot_bounds,
+            f_rot_step, pi0_step, n_grid_candidates, tol_final, min_modes, freq_match_tol,
+            top_k_results, use_frot_prior=False,
+        )
 
     found.sort(key=lambda c: c.score, reverse=True)
     return found[:top_k_results]
