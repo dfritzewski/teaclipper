@@ -618,7 +618,7 @@ def find_period_spacing_patterns(
     pi0_bounds: Tuple[float, float] = (2500.0, 6000.0),
     n_max: int = 60,
     max_span: int = 50,
-    min_fill: float = 0.6,
+    min_fill: float = 0.3,
     f_rot_bounds: Optional[Tuple[float, float]] = None,
     f_rot_step: float = 0.002,
     pi0_step: float = 2.0,
