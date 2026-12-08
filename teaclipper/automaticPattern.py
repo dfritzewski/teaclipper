@@ -1072,6 +1072,25 @@ METADATA_COLUMNS = [
     "chi2_red",
     "score",
     "n_matched",
+    "n_min",
+    "n_max",
+    "delta_n",
+    "fill_fraction",
+    "n_dom",
+    "f_dom_d_inv",
+    "p_dom_d",
+    "amp_dom",
+    "snr_dom",
+    "spin_dom",
+    "amp_ratio_2_1",
+    "amp_ratio_3_1",
+    "n_top2",
+    "n_top3",
+    "top3_all_matched",
+    "median_resid_pi0",
+    "max_resid_pi0",
+    "t_coh_d",
+    "freq_res_d_inv",
     "matched_n",
     "matched_freqs_d_inv",
     "predicted_missing_freqs_d_inv",
@@ -1085,6 +1104,7 @@ def save_metadata_summary(
     red_name: str,
     amigo_path: Union[str, Path],
     summary_csv_path: Union[str, Path],
+    tar_eval: Optional["GyreTarEvaluator"] = None,
 ) -> Path:
     """
     Upsert pattern metadata for a star into a shared CSV file across all
@@ -1117,7 +1137,47 @@ def save_metadata_summary(
             if n_min < n < n_max and n not in cand.matched_n
         ]
 
+        mi = np.array(cand.matched_indices)
+        amps = peaks.amp[mi]
+        top = np.argsort(amps)[::-1]
+        d = mi[top[0]]
+        n_of = dict(zip(cand.matched_indices, cand.matched_n))
+        _, s_dom = _f_co_and_s(peaks.freq[d], cand.f_rot, cand.k, cand.m)
+        glob_top3 = set(np.argsort(peaks.amp)[::-1][:3])
+
+        def _ratio(j):
+            return f"{amps[top[j]] / amps[top[0]]:.4f}" if len(top) > j else ""
+
+        def _nj(j):
+            return int(n_of[mi[top[j]]]) if len(top) > j else ""
+
+        if tar_eval is not None:
+            peq = _p_eq(peaks.freq[mi], cand.f_rot, cand.k, cand.m, tar_eval)
+            ph = np.mod(peq / cand.pi_0 - cand.alpha_g + 0.5, 1.0) - 0.5
+            res = np.abs(ph[np.isfinite(ph)])
+        else:
+            res = np.array([])
+
         new_rows.append({
+            "n_min": n_min,
+            "n_max": n_max,
+            "delta_n": n_max - n_min,
+            "fill_fraction": f"{len(mi) / (n_max - n_min + 1):.3f}",
+            "n_dom": int(n_of[d]),
+            "f_dom_d_inv": f"{peaks.freq[d]:.6f}",
+            "p_dom_d": f"{1.0 / peaks.freq[d]:.6f}",
+            "amp_dom": f"{peaks.amp[d]:.6g}",
+            "snr_dom": f"{peaks.snr[d]:.2f}",
+            "spin_dom": f"{float(s_dom):.4f}",
+            "amp_ratio_2_1": _ratio(1),
+            "amp_ratio_3_1": _ratio(2),
+            "n_top2": _nj(1),
+            "n_top3": _nj(2),
+            "top3_all_matched": int(glob_top3 <= set(cand.matched_indices)),
+            "median_resid_pi0": f"{np.median(res):.4f}" if res.size else "",
+            "max_resid_pi0": f"{res.max():.4f}" if res.size else "",
+            "t_coh_d": f"{1.0 / peaks.freq_res:.1f}" if peaks.freq_res else "",
+            "freq_res_d_inv": f"{peaks.freq_res:.5f}" if peaks.freq_res else "",
             "tic": tic_str,
             "red_name": red_name,
             "pattern_rank": rank,
@@ -1523,7 +1583,7 @@ def run_pattern_finder(
         star_out_dir = amigo_root / f"TIC{tic}"
         amigo_file = star_out_dir / f"TIC{tic}_spacings.amigo"
         export_amigo_file(patterns, peaks, amigo_file)
-        save_metadata_summary(patterns, peaks, red_name, amigo_file, summary_csv)
+        save_metadata_summary(patterns, peaks, red_name, amigo_file, summary_csv, tar_eval)
 
         if make_plots:
             for rank, cand in enumerate(patterns, start=1):
