@@ -214,12 +214,13 @@ def load_light_curve(
     lc_dir: Optional[Union[str, Path]] = None,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """
-    Read the stitched TESSutils light curve (``<lc_dir>/stitched<red_name>/lc_tic<TIC>_corrected_stitched.csv``,
+    Read the stitched TESSutils light curve (``<lc_dir>/stitched<red_name>/lc_tic<TIC>_corrected_stitched_detrended.csv``,
     default ``lc_dir = <base_dir>/TU``). Returns (time [d], flux) or None if it is not there.
     """
     root = Path(lc_dir) if lc_dir is not None else Path(base_dir) / "TU"
-    path = root / f"stitched{red_name}" / f"lc_tic{tic}_corrected_stitched.csv"
+    path = root / f"stitched{red_name}" / f"lc_tic{tic}_corrected_stitched_detrended.csv"
     if not path.exists():
+        print('not found')
         return None
     data = np.genfromtxt(path, delimiter=",", names=True)
     t, flux = np.asarray(data["time"], dtype=float), np.asarray(data["flux"], dtype=float)
@@ -897,7 +898,7 @@ def find_period_spacing_patterns(
         f_rot_grid = np.arange(f_lo, f_hi, f_rot_step)
 
         grid = _rayleigh_candidates(
-            freq[seeds], np.log1p(peaks.snr[seeds]), tar_eval, k, m,
+            freq[seeds], np.sqrt(peaks.snr[seeds]), tar_eval, k, m,
             f_rot_grid, pi0_grid, n_grid_candidates,
         )
 
@@ -927,6 +928,10 @@ def find_period_spacing_patterns(
             use_frot_prior=False, res_tol=res_tol, rel_window=rel_window,
         )
 
+    top3 = set(int(i) for i in clean_idx[np.argsort(peaks.snr[clean_idx])[::-1][:3]])
+    for c in found:
+        if not top3.intersection(c.matched_indices):
+            c.score -= 5.0
     found.sort(key=lambda c: c.score, reverse=True)
     return found[:top_k_results]
 
@@ -1361,8 +1366,10 @@ def plot_pattern_diagnostics(
 
     in_view = (p_all >= xlim_lo) & (p_all <= xlim_hi)
     ymax = float(np.max(peaks.amp[in_view])) if np.any(in_view) else float(np.max(peaks.amp))
+    print(spectrum)
     if spectrum is not None:
         p_spec = 1.0 / spectrum[0]
+
         sel = (p_spec >= xlim_lo) & (p_spec <= xlim_hi)
         if sel.any():
             o = np.argsort(p_spec[sel])
@@ -1563,7 +1570,7 @@ def run_pattern_finder(
     gyre_path: Optional[str] = None,
     lc_dir: Optional[Union[str, Path]] = None,
     res_tol: float = 0.1,
-    merge_res: float = 0.0,
+    merge_res: float = 0.5,
 ) -> Dict[int, List[PatternCandidate]]:
     """
     Package entry point matching your standardized directory workflow.
@@ -1615,7 +1622,7 @@ def run_pattern_finder(
             print(f"[TIC {tic}] Skipping due to input error: {exc}")
             results_by_tic[tic] = []
             continue
-
+        print(sts_file)
         lc = load_light_curve(tic, red_name, base_path, lc_dir)
         spectrum = None
         if lc is not None:
