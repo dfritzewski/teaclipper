@@ -316,8 +316,13 @@ class GyreTarEvaluator:
     The tables store the Chebyshev fit of lambda / (q^2 + l(l+1)), l = |m| + k, as
     function values at the extrema u_j = cos(j pi / n) of the fit variable
     u = (2x - (x_a + x_b)) / (x_a - x_b), with x = atan(q) / (pi / 2)
-    (see GYRE src/tar/tar_fit_m.fypp). Only gravito-inertial modes (k >= 0) are
-    read from the tables.
+    (see GYRE src/tar/tar_fit_m.fypp).
+
+    Rossby (r) modes have k < 0 and, in GYRE's convention, m > 0 (e.g. (k, m) = (-2, 1)): they
+    appear prograde in the inertial frame with f_in = m f_rot - f_co, so ``s`` = 2 f_rot / |f_co|
+    is passed in and q = -s. Their tables store lambda / lambda_norm as a function of
+    x = atan(q - q_0) / (pi / 2), q_0 = -l (l + 1) / m, l = m + |k| - 1, with lambda_norm = m^2 / (2|k| - 1)^2
+    (q^2 for k = -1). The modes exist only for s > s_crit = l (l + 1) / m and lambda -> 0 at s_crit.
 
     If no table is available a crude asymptotic approximation is used (with a
     warning) unless ``allow_fallback`` is False; it can be off by ~8% in lambda.
@@ -331,7 +336,7 @@ class GyreTarEvaluator:
         self._warned: set = set()
 
     def _load_gyre_cheb_table(self, k: int, m: int) -> Optional[callable]:
-        if k < 0 or self.tar_dir is None:
+        if self.tar_dir is None or (k < 0 and m <= 0):
             return None
 
         fname = self.tar_dir / f"tar_fit.m{m:+d}.k{k:+d}.h5"
@@ -345,6 +350,21 @@ class GyreTarEvaluator:
 
         n = len(vals) - 1
         coeffs = chebfit(np.cos(np.arange(n + 1) * np.pi / n), vals, n)
+        if k < 0:
+            s_crit = self.s_crit(k, m)
+
+            def eval_ross(s) -> np.ndarray:
+                s_arr = np.atleast_1d(np.asarray(s, dtype=float))
+                out = np.full(s_arr.shape, np.nan)
+                ok = np.isfinite(s_arr) & (s_arr > s_crit)
+                x = -np.arctan(s_arr[ok] - s_crit) / (0.5 * np.pi)
+                u = (2.0 * x - (x_a + x_b)) / (x_a - x_b)
+                norm = s_arr[ok] ** 2 if k == -1 else m**2 / (2.0 * abs(k) - 1.0) ** 2
+                out[ok] = chebval(u, coeffs) * norm
+                return out
+
+            return eval_ross
+
         l = abs(m) + k
 
         def eval_fn(q) -> np.ndarray:
@@ -359,6 +379,12 @@ class GyreTarEvaluator:
         return eval_fn
 
     @staticmethod
+    def s_crit(k: int, m: int) -> float:
+        """Smallest spin parameter at which a Rossby mode (k < 0, m > 0) exists."""
+        l = abs(m) + abs(k) - 1
+        return l * (l + 1.0) / max(abs(m), 1)
+
+    @staticmethod
     def _asymptotic_lambda(k: int, m: int, s: np.ndarray) -> np.ndarray:
         s = np.asarray(s, dtype=float)
         if k >= 0:
@@ -368,12 +394,10 @@ class GyreTarEvaluator:
                 return (m**2) + (lam0 - m**2) / (1.0 + 0.55 * s + 0.12 * s**2)
             return lam0 + ((2 * k + 1) ** 2) * (s**2) / (1.0 + 1.0 / np.maximum(s, 1e-3))
         else:
-            s_crit = (abs(m) + abs(k) - 1) * (abs(m) + abs(k)) / max(abs(m), 1)
-            return np.where(
-                s > s_crit,
-                ((s - s_crit) ** 2) / ((2 * abs(k) - 1) ** 2),
-                np.nan,
-            )
+            # Rossby modes: lambda = 0 at s_crit, saturating at m^2 / (2|k| - 1)^2 for s -> infinity
+            s_crit = GyreTarEvaluator.s_crit(k, m)
+            lam_inf = (m**2) / ((2.0 * abs(k) - 1.0) ** 2)
+            return np.where(s > s_crit, lam_inf * (1.0 - s_crit / np.maximum(s, s_crit)), np.nan)
 
     def __call__(self, k: int, m: int, s: np.ndarray) -> np.ndarray:
         if (k, m) not in self._cache:
@@ -440,7 +464,8 @@ def flag_combinations_and_harmonics(peaks: PeakList, tol: float = 1.5e-3) -> Non
             peaks.is_comb_or_harm[idx] = True
 
 
-S_MAX = 25.0  # largest spin parameter 2 f_rot / f_co considered
+S_MAX = 25.0  # largest spin parameter 2 f_rot / f_co considered (gravito-inertial modes)
+S_MAX_ROSSBY = 60.0  # same for Rossby modes, whose frequencies cluster just below m f_rot
 
 
 def _f_co_and_s(f_in: np.ndarray, f_rot, k: int, m: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -454,7 +479,7 @@ def _p_eq(f_in, f_rot, k: int, m: int, tar_eval) -> np.ndarray:
     """Non-rotating equivalent period P_eq = P_co sqrt(lambda) [s]; NaN where undefined."""
     f_in, f_rot = np.broadcast_arrays(np.asarray(f_in, dtype=float), np.asarray(f_rot, dtype=float))
     f_co, s = _f_co_and_s(f_in, f_rot, k, m)
-    ok = np.isfinite(s) & (s > 0) & (s <= S_MAX)
+    ok = np.isfinite(s) & (s > 0) & (s <= (S_MAX if k >= 0 else S_MAX_ROSSBY))
     lam = np.full(s.shape, np.nan)
     if np.any(ok):
         lam[ok] = tar_eval(k, m, s[ok])
@@ -737,8 +762,15 @@ def _predict_ladder(
     f_rot: float, pi0: float, alpha: float, n_values: Sequence[int], k: int, m: int, tar_eval
 ) -> Dict[int, float]:
     """Predicted f_in for each order, by interpolating the monotonic P_eq(f_in) relation."""
-    f_start = m * f_rot if k >= 0 else 0.0
-    f_grid = f_start + np.geomspace(0.02, 15.0, 6000)
+    if k >= 0:
+        f_grid = m * f_rot + np.geomspace(0.02, 15.0, 6000)
+    else:
+        # r modes live in (m f_rot - 2 f_rot / s_crit, m f_rot)
+        f_min = max(1e-4, (m - 2.0 / tar_eval.s_crit(k, m)) * f_rot)
+        f_max = m * f_rot * (1.0 - 1e-5)
+        if f_max <= f_min:
+            return {}
+        f_grid = np.linspace(f_min, f_max, 6000)
     peq = _p_eq(f_grid, f_rot, k, m, tar_eval)
     ok = np.isfinite(peq)
     f_ok, p_ok = f_grid[ok], peq[ok]
@@ -834,14 +866,19 @@ def find_period_spacing_patterns(
 
     found: List[PatternCandidate] = []
     for centre in centres:
-        window = max(period_window, rel_window * period[centre])
+        window = max(period_window, rel_window * period[centre]) if k >= 0 else period_window
         in_window = clean_idx[np.abs(period[clean_idx] - period[centre]) <= window]
         seeds = in_window[np.argsort(peaks.snr[in_window])[::-1][:n_seed_peaks]]
         if len(seeds) < 4:
             continue
 
-        f_hi = freq[seeds].min() / max(m, 1) * 0.999 if k >= 0 else 4.0
-        f_lo = 0.02
+        if k >= 0:
+            f_lo, f_hi = 0.02, freq[seeds].min() / max(m, 1) * 0.999
+        else:
+            # r modes: m f_rot - 2 f_rot / s_crit < f_in < m f_rot - 2 f_rot / S_MAX_ROSSBY
+            s_crit = tar_eval.s_crit(k, m)
+            f_lo = max(0.02, freq[seeds].min() / (m - 2.0 / S_MAX_ROSSBY))
+            f_hi = freq[seeds].max() / (m - 2.0 / s_crit)
         if use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1) and freq[centre] > 1.0:
             f_mid = 0.836 * freq[centre] - 0.272
             f_lo = max(f_lo, f_mid - prior_nsigma * 0.302)
@@ -963,13 +1000,13 @@ def _refine_candidate(
 def find_star_patterns(
     peaks: PeakList,
     tar_eval: GyreTarEvaluator,
-    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2)),
+    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2), (-2, 1)),
     freq_match_tol: float = 0.005,
-    max_patterns_per_star: int = 2,
+    max_patterns_per_star: int = 3,
     **finder_kwargs,
 ) -> List[PatternCandidate]:
     """
-    Search across prograde dipole (0, +1) and prograde quadrupole (0, +2) modes.
+    Search across prograde dipole (0, +1), prograde quadrupole (0, +2) and dipole Rossby (-2, +1) modes.
     Pi_0 is shared by all degrees, so once a pattern is accepted, later modes are
     searched only near its (f_rot, Pi_0) on the peaks it did not claim.
     """
@@ -1528,7 +1565,7 @@ def run_pattern_finder(
         Prefix for the AMiGO output directory (default "amigo_good" ->
         "amigo_good_<red_name>/TIC<tic>/TIC<tic>_spacings.amigo").
     modes : sequence of (k, m) tuples
-        Geometries to search (default: prograde dipole (0, 1) and quadrupole (0, 2)).
+        Geometries to search (default: prograde dipole (0, 1), quadrupole (0, 2) and Rossby (-2, 1)).
     lc_dir : str or Path, optional
         TESSutils directory with ``stitched<red_name>/lc_tic<TIC>_corrected_stitched.csv``
         (default ``<base_dir>/TU``). If the light curve is found, its longest gap-free stretch
