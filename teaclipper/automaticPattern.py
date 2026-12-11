@@ -606,7 +606,9 @@ def _track_ladder(
     amp_factor: Optional[np.ndarray] = None,
     tol_gain: float = 0.3,
     sigma_z: float = 3.0,
-    tol_cap: float = 0.3,
+    tol_cap: float = 0.15,
+    max_phase_dev: float = 0.15,
+    max_deg: int = 6,
 ) -> Dict[int, int]:
     """
     Grow a ladder from the ``init_idx`` seed peaks in period space.
@@ -618,6 +620,8 @@ def _track_ladder(
     order range grows by ``grow`` orders per side and iteration. The tolerance of each peak never
     drops below ``sigma_z`` times its own P_eq uncertainty (so poorly located, e.g. unresolved,
     modes are matched loosely, and more loosely at long periods), nor exceeds ``tol_cap`` * Pi_0.
+    Matches must also lie within ``max_phase_dev`` * Pi_0 of the straight ladder (a vertical ridge in the
+    echelle diagram), and the smooth deviation is a polynomial of degree at most ``max_deg``.
     Returns {n: peak index}.
     """
     valid = np.where(np.isfinite(peq))[0]
@@ -640,7 +644,8 @@ def _track_ladder(
     init_set = set(int(i) for i in init_idx)
     is_init = np.array([int(i) in init_set for i in valid])
     tol0 = np.minimum(np.maximum(tol_init * pi0 * g_tol, sigma_z * sigma), tol_cap * pi0)
-    sel = best_per_order(is_init & (np.abs(delta) <= tol0), np.abs(delta))
+    on_ridge = np.abs(delta) <= max_phase_dev * pi0
+    sel = best_per_order(is_init & on_ridge & (np.abs(delta) <= tol0), np.abs(delta))
     if len(sel) < 3:
         return {}
 
@@ -648,7 +653,7 @@ def _track_ladder(
         tol = tol_init * (tol_final / tol_init) ** (it / max(n_iter - 1, 1))
         ns = np.array(sorted(sel))
         ds = delta[[sel[n] for n in ns]]
-        deg = int(np.clip(len(ns) // 3, 1, 6))
+        deg = int(np.clip(len(ns) // 5, 1, max_deg))
         n_c = ns.mean()
         coef = np.polyfit(ns - n_c, ds, min(deg, len(ns) - 2), w=g[[sel[n] for n in ns]])
         n_lo, n_hi = ns.min(), ns.max()
@@ -664,7 +669,7 @@ def _track_ladder(
         dev = np.abs(delta - curve)
         tol_i = np.minimum(np.maximum(tol * pi0 * g_tol, sigma_z * sigma), tol_cap * pi0)
         in_range = (n_near >= n_lo - grow) & (n_near <= n_hi + grow)
-        new = _largest_cluster(best_per_order(in_range & (dev <= tol_i), dev), max_gap)
+        new = _largest_cluster(best_per_order(in_range & on_ridge & (dev <= tol_i), dev), max_gap)
         if len(new) < 3:
             break
         sel = new
@@ -719,13 +724,14 @@ def _ladder_score(
     detect_prob: float = 0.85,
     sigma_peq: Optional[np.ndarray] = None,
     sigma_z: float = 3.0,
-    tol_cap: float = 0.3,
+    tol_cap: float = 0.15,
 ) -> float:
     """
     Log-likelihood ratio of "pattern" vs "chance alignment": every matched order
     contributes ln(q / p), every empty order between the first and last match
     ln((1 - q) / (1 - p)), where p is the probability that an unrelated peak falls inside
-    the tolerance window of an order (from the local density of peaks in P_eq). Peaks with a
+    the tolerance window of an order (Poisson probability from the local density of peaks in P_eq;
+    it approaches 1 for wide windows in dense regions, which then earn no credit). Peaks with a
     large P_eq uncertainty (``sigma_peq``) have wider windows, hence larger p and less credit.
     """
     n_all = np.array(sorted(n_matched))
@@ -739,7 +745,8 @@ def _ladder_score(
     else:
         tol_j = np.clip(sigma_z * np.nan_to_num(sigma_peq) / pi0, tol_final, tol_cap)
     tol_j = np.maximum(tol_j, tol_final)
-    p_chance = float(np.clip(density * 2.0 * np.median(tol_j[in_range]) if in_range.any() else 1e-3, 1e-3, 0.5))
+    width_bar = 2.0 * np.median(tol_j[in_range]) if in_range.any() else 0.0
+    p_chance = float(np.clip(1.0 - np.exp(-density * min(width_bar, 1.0)), 1e-3, 0.95))
 
     llr = 0.0
     span = n_hi - n_lo + 1.0
@@ -751,7 +758,7 @@ def _ladder_score(
                 # chance of an unrelated peak at least this strong inside this peak's tolerance window
                 dens_j = max((in_range & (snr >= snr[j])).sum() / span, 0.2)
                 g_j = 1.0 if amp_factor is None else amp_factor[j]
-                p_j = float(np.clip(dens_j * 2.0 * tol_j[j] * g_j, 1e-3, 0.5))
+                p_j = float(np.clip(1.0 - np.exp(-dens_j * min(2.0 * tol_j[j] * g_j, 1.0)), 1e-3, 0.99))
             llr += weights[j] * np.log(detect_prob / p_j)
         else:
             llr += np.log((1.0 - detect_prob) / (1.0 - p_chance))
@@ -799,7 +806,7 @@ def find_period_spacing_patterns(
     min_period: float = 0.1,
     n_centres: int = 3,
     n_seed_peaks: int = 12,
-    pi0_bounds: Tuple[float, float] = (2500.0, 6000.0),
+    pi0_bounds: Tuple[float, float] = (2900.0, 6000.0),
     n_max: int = 120,
     max_span: int = 50,
     min_fill: float = 0.3,
@@ -894,7 +901,12 @@ def find_period_spacing_patterns(
             f_rot_grid, pi0_grid, n_grid_candidates,
         )
 
+        # the Rayleigh statistic is also maximal at Pi_0 / 2; always score the 2 Pi_0 alias head to head
+        proposals = list(grid)
         for _, f_rot, pi0, alpha in grid:
+            if 2.0 * pi0 <= pi0_bounds[1]:
+                proposals += [(0.0, f_rot, 2.0 * pi0, 0.5 * alpha), (0.0, f_rot, 2.0 * pi0, 0.5 * (alpha + 1.0))]
+        for _, f_rot, pi0, alpha in proposals:
             cand = _refine_candidate(
                 peaks, tar_eval, k, m, f_rot, pi0, alpha, seeds, weights, sigma_f, tol_final, min_modes,
                 (0.9 * pi0_bounds[0], 1.1 * pi0_bounds[1]), n_max, max_span, min_fill, min_period=min_period,
@@ -976,6 +988,9 @@ def _refine_candidate(
     if not (pi0_bounds[0] <= pi0 <= pi0_bounds[1]) or ns.max() > n_max or ns.max() - ns.min() + 1 > max_span:
         return None
     if len(ns) < min_fill * (ns.max() - ns.min() + 1):
+        return None
+    ph_resid = np.abs(resid) / pi0
+    if float(np.median(ph_resid)) > 0.06 or float(np.percentile(ph_resid, 90)) > 0.12:
         return None
     score = _ladder_score(
         ladder, peq, pi0, alpha, tol_final, weights, snr=peaks.snr, amp_factor=amp_f, sigma_peq=sigma_peq
