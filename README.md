@@ -1,17 +1,17 @@
-Tea clipper: TEss Asteroseismic Combined LIght curve Pipeline for PERiod spacings
+Teaclipper: TEss Asteroseismic Combined LIght curve Pipeline for PERiod spacings
 ================================================================
 <p align="center">
-<img src="res/teaclipper_logo.png" width="250" alt="Tea Clipper logo">
+<img src="res/teaclipper_logo.png" width="250" alt="teaclipper logo">
 </p>
 
 Author: Dario Fritzewski (dario.fritzewski@kuleuven.be)
 
-Tea Clipper is a Python package combining various Python packages developed by the asteroseismology group at the Institute of Astronomy (IvS) at KU Leuven. Its main purpose is to enable a smooth workflow for gravity mode asteroseismology by providing a unified interface to three main packages:
+`teaclipper` is a Python package combining various Python packages developed by the asteroseismology group at the Institute of Astronomy (IvS) at KU Leuven. Its main purpose is to enable a smooth workflow for gravity mode asteroseismology by providing a unified interface to three main packages:
 1. `tessutils` for obtaining light curves from TESS full-frame images (https://github.com/IvS-Asteroseismology/tessutils)
 2. `star shadow` as the pre-whitening code (https://github.com/IvS-Asteroseismology/star_shadow)
 3. `AMiGO` for fitting detected period-spacing patterns (https://github.com/IvS-Asteroseismology/amigo)
 
-In addition, to the unifying the I/O processes of these packages, Tea Clipper offers two GUIs for light curve analysis and period spacing pattern identification and fitting. Below, an example workflow for *one* star is outlined. The package is meant to facilitate the asteroseismic analysis of multiple stars at the same time by allowing batch processing of TIC IDs. Both GUIs support the analysis and classification of many stars without exciting the main window.
+In addition, to the unifying the I/O processes of these packages, `teaclipper` offers two GUIs for light curve analysis and period spacing pattern identification and fitting as well as an module for automated period spacing pattern identification. Below, an example workflow for *one* star is outlined. The package is meant to facilitate the asteroseismic analysis of multiple stars at the same time by allowing batch processing a list of TIC IDs. Both GUIs support the analysis and classification of many stars without exciting the main window.
 
 Workflow
 ------------
@@ -60,7 +60,14 @@ prewhitenSTS.prewhiten_all(TICs, red_name=red_name)
 
 This runs `starshadow` and creates all relevant files in the folder `STS`. Note that depending on the number of data points this step might take a while. In case you are working with eclipsing binaries, you can add `EB = True` as an argument to also identify the orbital harmonics with `starshadow`. 
 
-6. Finally, we can extract the gravity mode period spacing pattern and analyse it with `AMiGO`. If you used `EB = True` before, add `analysis_file=5` as an argument below.
+6. Once all frequencies are pre-whitened we can try to identify the period spacing pattern automatically.
+
+```
+from teaclipper import automaticPattern
+automaticPattern.run_pattern_finder(TICs, red_name=red_name)
+```
+
+7. Finally, we can adjust or (in case you skipped step 6) extract the gravity mode period spacing pattern and analyse it with `AMiGO`. If you used `EB = True` before, add `analysis_file=5` as an argument below to remove the orbital harmonics from the periodogram.
 
 ```
 from teaclipper import findPatterns
@@ -83,3 +90,13 @@ Installation instructions
 Tea clipper needs a running installation of `tessutils`, `starshadow`, and `AMiGO`, in addition it requires `tk`. The `requirements.txt` includes all packages required to run tea clipper and `tessutils`, `starshadow`, and `AMiGO`. Alternatively, `teaclipper.yml` can be used to setup a conda environment, however, it might be slow. For problems with installing any of the other IvS packages please consult their respective github pages.
 
 Be aware that installing *all* packages from the `conda-forge` channel might lead to problems with `tk`. Hence, it is recommended to have `default` as your higher priority channel to install all packages available on `default` installed through this channel. In particular, use `default` for `python`, `matplotlib`, and `tk`.
+
+Optional setting
+--------------------
+Each of the different steps has a lot of different options to control the workflow and adapt it to your needs. Please see the docstrings of the functions listed above to understand the settings.
+
+References
+---------------
+
+When using `teaclipper` please cite Fritzewski et al (in prep.) where the pipeline was first introduced. Depending on which part you are using please also cite the relevant papers for [`tessutils`](https://github.com/IvS-Asteroseismology/tessutils), [`star shadow`](https://github.com/IvS-Asteroseismology/star_shadow), and [`AMiGO`](https://github.com/IvS-Asteroseismology/amigo).
+

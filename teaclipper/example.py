@@ -14,6 +14,7 @@ from . import TUcluster
 from . import detrendLCs
 from . import LCcheckGUI
 from . import prewhitenSTS
+from . import automaticPattern
 from . import findPatterns
 
 TICs = [374944608]
@@ -34,6 +35,9 @@ if __name__ == "__main__":
 
     # pre-whiten frequencies with Star Shadow
     prewhitenSTS.prewhiten_all(TICs, red_name=red_name)
+    
+    # optionally find pattern automatically
+    automaticPattern.run_pattern_finder(TICS, red_name=red_name)
 
     # Interactive AMiGO fitting
     findPatterns.analyse_all(TICs, red_name=red_name)
