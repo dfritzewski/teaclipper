@@ -764,10 +764,11 @@ def find_period_spacing_patterns(
     k: int = 0,
     m: int = 1,
     period_window: float = 0.1,
+    min_period: float = 0.1,
     n_centres: int = 3,
     n_seed_peaks: int = 12,
     pi0_bounds: Tuple[float, float] = (2500.0, 6000.0),
-    n_max: int = 60,
+    n_max: int = 120,
     max_span: int = 50,
     min_fill: float = 0.3,
     f_rot_bounds: Optional[Tuple[float, float]] = None,
@@ -775,7 +776,7 @@ def find_period_spacing_patterns(
     pi0_step: float = 2.0,
     n_grid_candidates: int = 60,
     tol_final: float = 0.008,
-    min_modes: int = 5,
+    min_modes: int = 4,
     freq_match_tol: float = 0.005,
     top_k_results: int = 5,
     use_frot_prior: bool = True,
@@ -784,7 +785,8 @@ def find_period_spacing_patterns(
     rel_window: float = 0.25,
 ) -> List[PatternCandidate]:
     """
-    Find (f_rot, Pi_0, alpha) ladders P_eq = Pi_0 (n + alpha) in the peak list.
+    Find (f_rot, Pi_0, alpha) ladders P_eq = Pi_0 (n + alpha) in the peak list restricted to the
+    g-mode domain by min_period.
 
     1. Seeds: for each of the ``n_centres`` strongest clean peaks, the strongest
        ``n_seed_peaks`` peaks within +/- ``period_window`` [d] of its period.
@@ -815,7 +817,9 @@ def find_period_spacing_patterns(
     """
     flag_combinations_and_harmonics(peaks, tol=freq_match_tol)
 
-    clean_idx = np.where(~peaks.is_comb_or_harm)[0]
+    in_g_regime = (1.0 / peaks.freq) > min_period
+
+    clean_idx = np.where((~peaks.is_comb_or_harm) & in_g_regime)[0]
     if len(clean_idx) < 3:
         clean_idx = np.arange(len(peaks.freq))
     if len(clean_idx) < 3:
@@ -856,7 +860,7 @@ def find_period_spacing_patterns(
         for _, f_rot, pi0, alpha in grid:
             cand = _refine_candidate(
                 peaks, tar_eval, k, m, f_rot, pi0, alpha, seeds, weights, sigma_f, tol_final, min_modes,
-                (0.9 * pi0_bounds[0], 1.1 * pi0_bounds[1]), n_max, max_span, min_fill,
+                (0.9 * pi0_bounds[0], 1.1 * pi0_bounds[1]), n_max, max_span, min_fill, min_period=min_period,
             )
             if cand is None:
                 continue
@@ -866,12 +870,12 @@ def find_period_spacing_patterns(
 
     if not found and use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1):
         return find_period_spacing_patterns(
-            peaks, tar_eval, k=k, m=m, period_window=period_window, n_centres=n_centres,
-            n_seed_peaks=n_seed_peaks, pi0_bounds=pi0_bounds, n_max=n_max, max_span=max_span,
-            min_fill=min_fill, f_rot_bounds=f_rot_bounds, f_rot_step=f_rot_step, pi0_step=pi0_step,
-            n_grid_candidates=n_grid_candidates, tol_final=tol_final, min_modes=min_modes,
-            freq_match_tol=freq_match_tol, top_k_results=top_k_results, use_frot_prior=False,
-            res_tol=res_tol, rel_window=rel_window,
+            peaks, tar_eval, k=k, m=m, period_window=period_window, min_period=min_period,
+            n_centres=n_centres, n_seed_peaks=n_seed_peaks, pi0_bounds=pi0_bounds, n_max=n_max,
+            max_span=max_span, min_fill=min_fill, f_rot_bounds=f_rot_bounds, f_rot_step=f_rot_step,
+            pi0_step=pi0_step, n_grid_candidates=n_grid_candidates, tol_final=tol_final,
+            min_modes=min_modes, freq_match_tol=freq_match_tol, top_k_results=top_k_results,
+            use_frot_prior=False, res_tol=res_tol, rel_window=rel_window,
         )
 
     found.sort(key=lambda c: c.score, reverse=True)
@@ -895,15 +899,18 @@ def _refine_candidate(
     n_max: int = 1000,
     max_span: int = 1000,
     min_fill: float = 0.0,
+    min_period: float = 0.1,
 ) -> Optional[PatternCandidate]:
     """Grow, polish and score one (f_rot, Pi_0, alpha) proposal; None if it does not hold up."""
     freq = peaks.freq
+    not_g_mode = (1.0 / freq) <= min_period
     init = seeds
     ladder: Dict[int, int] = {}
     amp_f = _amp_factor(peaks.snr)
 
     for _ in range(3):
         peq = _p_eq(freq, f_rot, k, m, tar_eval)
+        peq[not_g_mode] = np.nan
         sigma_peq = _sigma_peq(freq, sigma_f, f_rot, k, m, tar_eval)
         ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f)
         if len(ladder) < min_modes:
@@ -920,6 +927,7 @@ def _refine_candidate(
             break
 
     peq = _p_eq(freq, f_rot, k, m, tar_eval)
+    peq[not_g_mode] = np.nan
     sigma_peq = _sigma_peq(freq, sigma_f, f_rot, k, m, tar_eval)
     ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f)
     if len(ladder) < min_modes:
@@ -1496,7 +1504,7 @@ def run_pattern_finder(
     red_name: str,
     base_dir: Union[str, Path] = ".",
     amigo_root_prefix: str = "amigo_good",
-    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2)),
+    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2), (-2, 1)),
     min_snr: float = 3.0,
     freq_match_tol: float = 0.005,
     make_plots: bool = True,
