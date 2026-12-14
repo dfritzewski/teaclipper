@@ -928,10 +928,16 @@ def find_period_spacing_patterns(
             use_frot_prior=False, res_tol=res_tol, rel_window=rel_window,
         )
 
-    top3 = set(int(i) for i in clean_idx[np.argsort(peaks.snr[clean_idx])[::-1][:3]])
-    for c in found:
-        if not top3.intersection(c.matched_indices):
-            c.score -= 5.0
+    g_clean = clean_idx[(1.0 / peaks.freq[clean_idx]) > min_period]
+    if len(g_clean) > 0:
+        top4 = set(int(i) for i in g_clean[np.argsort(peaks.amp[g_clean])[::-1][:4]])
+        max_g_amp = float(np.max(peaks.amp[g_clean]))
+        found = [
+            c for c in found
+            if top4.intersection(c.matched_indices)
+            and float(np.max(peaks.amp[c.matched_indices])) >= 0.25 * max_g_amp
+        ]
+
     found.sort(key=lambda c: c.score, reverse=True)
     return found[:top_k_results]
 
@@ -1147,10 +1153,10 @@ def export_modelling_summary(
     cols = ["frot", "frot_e", "Pi0", "Pi0_e", "alpha", "chi2_min", "amigo_command", "gyre_dir"]
     rows = []
     for cand in cand_list:
-        frot_lo = round(max(0.0, cand.f_rot - 0.15), 3)
-        frot_hi = round(cand.f_rot + 0.15, 3)
-        pi0_lo = int(max(500, round(cand.pi_0 - 400, -1)))
-        pi0_hi = int(round(cand.pi_0 + 400, -1))
+        frot_lo = round(max(0.0, cand.f_rot - 0.2), 3)
+        frot_hi = round(cand.f_rot + 0.2, 3)
+        pi0_lo = int(max(500, round(cand.pi_0 - 600, -1)))
+        pi0_hi = int(round(cand.pi_0 + 600, -1))
         amigo_cmd = repr({
             "frot_bnd": [frot_lo, frot_hi, 0.005],
             "Pi0_bnd": [pi0_lo, pi0_hi, 10],
@@ -1417,7 +1423,6 @@ def plot_pattern_diagnostics(
 
     in_view = (p_all >= xlim_lo) & (p_all <= xlim_hi)
     ymax = float(np.max(peaks.amp[in_view])) if np.any(in_view) else float(np.max(peaks.amp))
-    print(spectrum)
     if spectrum is not None:
         p_spec = 1.0 / spectrum[0]
 

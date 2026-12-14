@@ -141,8 +141,8 @@ def _ensure_flat_amigo_files(amigo_root: Path, tic: int, meta_by_tic: dict) -> N
             k = int(row['k'])
             m = int(row['m'])
             cmd = repr({
-                'frot_bnd': [round(max(0.0, f_rot - 0.15), 3), round(f_rot + 0.15, 3), 0.005],
-                'Pi0_bnd': [int(max(500, round(pi0 - 400, -1))), int(round(pi0 + 400, -1)), 10],
+                'frot_bnd': [round(max(0.0, f_rot - 0.2), 3), round(f_rot + 0.2, 3), 0.005],
+                'Pi0_bnd': [int(max(500, round(pi0 - 600, -1))), int(round(pi0 + 600, -1)), 10],
                 'kval': k,
                 'mval': m,
                 'nthreads': 16,
@@ -191,7 +191,11 @@ def vet_automatic_patterns(amigo_root, TICs=None, LCdir='./TU/', red_name='',
 
     if TICs is None:
         if meta_by_tic:
-            TICs = list(meta_by_tic.keys())
+            TICs = sorted(
+                meta_by_tic.keys(),
+                key=lambda t: float(meta_by_tic[t].get('score', 0.0)),
+                reverse=True,
+            )
         else:
             TICs = sorted(
                 int(p.name[3:]) for p in root.glob('TIC*')

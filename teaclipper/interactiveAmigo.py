@@ -758,6 +758,16 @@ class InteractivePatternPlotter:
         '''
         self._clear_ax(self.ax_chi)
 
+        # Guard against failed AMiGO fits (sentinel chi2 <= 0 or no valid grid points)
+        if (self.amigo_res.chi2_full is None
+                or np.nanmin(self.amigo_res.chi2_full) <= 0
+                or self.amigo_res.deg_freedom is None
+                or self.amigo_res.deg_freedom <= 0):
+            print("AMiGO fit failed (no valid models in grid). Try wider bounds or 'diagnostic': 'frequency'.")
+            self.ax_chi.text(0.5, 0.5, "AMiGO fit failed\n(check bounds / diagnostic='frequency')",
+                         ha="center", va="center", transform=self.ax_chi.transAxes, color="red")
+            return
+
         # make chisq landscape
         redchi2_cutoff = (chi2dist.ppf(0.999, self.amigo_res.deg_freedom)
                           / self.amigo_res.deg_freedom)
