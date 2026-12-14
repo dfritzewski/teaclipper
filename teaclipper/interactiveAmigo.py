@@ -32,6 +32,7 @@ from amigo import compute_rotation
 import star_shadow as sts
 
 from . import utils
+from .automaticPattern import GyreTarEvaluator, _p_eq
 
 
 class AMiGO_data:
@@ -218,7 +219,7 @@ class StarData:
         None.
 
         '''
-        lcdf = utils.load_lc(self.TIC)
+        lcdf = utils.load_lc(self.TIC, version=self.version)
         self.lc = lcdf
 
     def load_pw(self):
@@ -293,8 +294,18 @@ class InteractivePatternPlotter:
         self._setup_plot()
         self._connect_events()
 
-        # set status of fit
+        # set status of fit and manual adjustments
         self.fitted = False
+        self.was_adjusted = False
+        self.vetting_csv_name = 'vetting_summary.csv'
+        self._tar_eval = None
+        self.pg_scatter = None
+        self.ech_scatter = None
+        self.ech_to_good_idx = np.array([], dtype=int)
+        self.candidate_blocks = []
+        self.cand_rank = 0
+        self._full_pg_xlim = (0.0, 2.0)
+        self._full_pg_ylim = (0.0, 1.0)
 
     def _setup_plot(self):
         '''
@@ -309,11 +320,11 @@ class InteractivePatternPlotter:
 
         # Define the main grid (4 rows high, 3 columns wide)
         gs = GridSpec(4, 3, figure=self.fig, height_ratios=[5.5, 1, 3, 2],
-                      width_ratios=[4.5, 2.5, 1])
+                      width_ratios=[3.5, 2.0, 2.5])
 
         # Adjust spacing between subplots
-        gs.update(left=0.08, right=0.98, bottom=0.08, top=0.85,
-                  wspace=0.3, hspace=0.3)
+        gs.update(left=0.07, right=0.98, bottom=0.08, top=0.85,
+                  wspace=0.28, hspace=0.3)
 
         # 1. Periodogram Axis (ax_pg)
         self.ax_pg = self.fig.add_subplot(gs[0:1, :])
@@ -327,18 +338,9 @@ class InteractivePatternPlotter:
         self.ax_chi = self.fig.add_subplot(gs[2:, 1])
         utils.make_ticks(self.ax_chi)
 
-        # 4. 1D Chi-squared Axes (ax_frot, ax_pi0)
-        gs_1d_chi = GridSpecFromSubplotSpec(3, 1, subplot_spec=gs[2:4, 2], height_ratios=[1, 4, 4],
-                                            hspace=0.05)
-
-        self.ax_frot = self.fig.add_subplot(gs_1d_chi[1, 0])
-
-        self.ax_pi0 = self.fig.add_subplot(gs_1d_chi[2, 0])
-        utils.make_ticks(self.ax_pi0)
-
-        # Configure frot axis
-        self.ax_frot.tick_params(labelbottom=False, labeltop=True)  # Hide x-labels on frot
-        utils.make_ticks(self.ax_frot)
+        # 4. Stretched TAR Echelle Diagram Axis (ax_ech)
+        self.ax_ech = self.fig.add_subplot(gs[2:, 2])
+        utils.make_ticks(self.ax_ech)
 
         # Set labels and titles
         self.ax_pg.set_xlabel('Period [d]')
@@ -346,6 +348,9 @@ class InteractivePatternPlotter:
 
         self.ax_psp.set_xlabel('Period [d]')
         self.ax_psp.set_ylabel(r'$\Delta P$ [s]')
+
+        self.ax_ech.set_xlabel(r'$(P_{\rm eq}/\Pi_0 - \alpha_g)\ \mathrm{mod}\ 1$')
+        self.ax_ech.set_ylabel(r'$P_{\rm eq}/\Pi_0$')
 
     def _connect_events(self):
         '''
@@ -373,7 +378,7 @@ class InteractivePatternPlotter:
         None.
 
         '''
-        for artist in ax.lines + ax.collections:
+        for artist in ax.lines + ax.collections + ax.patches + ax.texts:
             artist.remove()
 
     def _update_plot(self):
@@ -403,6 +408,7 @@ class InteractivePatternPlotter:
         self._plot_periodogram()
 
         self._plot_pattern()
+        self._plot_echelle()
 
         if (self.amigo_res.modes is not None) and (self.fitted):
             self._plot_theory_pattern_live()
@@ -427,9 +433,9 @@ class InteractivePatternPlotter:
         scgfreq_residall, scgamp_residall = self.pg_residall
 
         # plot pg and residuals after pre-whitening
-        self.ax_pg.plot(1 / scgfreq_residharm, scgamp_residharm, color='lightgrey',
+        self.ax_pg.plot(1 / scgfreq_residharm, scgamp_residharm, color='grey',
                         label="LS resid_harm")
-        self.ax_pg.plot(1 / scgfreq_residall, scgamp_residall, color='grey', label="LS resid_all")
+        self.ax_pg.plot(1 / scgfreq_residall, scgamp_residall, color='lightgrey', label="LS resid_all")
 
         # add pre-whitened frequencies
         self.ax_pg.vlines(1 / self.good_freq, np.zeros_like(self.good_freq), self.good_amp,
@@ -447,12 +453,14 @@ class InteractivePatternPlotter:
                               label='Orbital harmonics')
 
         # add markers for pre-whitened frequencies
-        self.ax_pg.scatter(1 / self.good_freq, self.good_amp, c=self.snr[~self.h_bool], marker='x',
-                           label='S/N', vmin=0, vmax=self.snr_thresh, cmap='bwr', zorder=2,
-                           picker=True, pickradius=5)
+        self.pg_scatter = self.ax_pg.scatter(
+            1 / self.good_freq, self.good_amp, c=self.snr[~self.h_bool], marker='x',
+            label='S/N', vmin=0, vmax=self.snr_thresh, cmap='bwr', zorder=2,
+            picker=True, pickradius=5,
+        )
 
         # overplot selected frequencies and gaps
-        self.ax_pg.scatter(self.picklistx, self.picklisty, c='g', marker='x', zorder=3, picker=True)
+        self.ax_pg.scatter(self.picklistx, self.picklisty, c='g', marker='x', zorder=3)
         self.ax_pg.vlines(self.gaplist, 0, max(self.amp), colors='g')
 
     def _plot_lc(self):
@@ -489,6 +497,56 @@ class InteractivePatternPlotter:
         except Exception as error:  # which error can occur here?
             print(error)
 
+    @staticmethod
+    def _parse_amigo_blocks(pattern_path):
+        """Parse ``TIC<tic>_spacings.amigo`` into ``[(periods, gaps), ...]`` per ``***`` block."""
+        path = Path(pattern_path)
+        if not path.exists():
+            return []
+        blocks = []
+        cur_pers = []
+        cur_gaps = []
+        saw_gap = False
+        for raw in path.read_text(encoding='utf-8').splitlines():
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line.startswith('***'):
+                if cur_pers:
+                    blocks.append((cur_pers, cur_gaps))
+                cur_pers = []
+                cur_gaps = []
+                saw_gap = False
+                continue
+            if line.startswith('--'):
+                saw_gap = True
+                continue
+            parts = line.split()
+            try:
+                per = float(parts[0])
+            except (ValueError, IndexError):
+                continue
+            if saw_gap and cur_pers:
+                cur_gaps.append(0.5 * (cur_pers[-1] + per))
+            saw_gap = False
+            cur_pers.append(per)
+        if cur_pers:
+            blocks.append((cur_pers, cur_gaps))
+        return blocks
+
+    def _apply_candidate_block(self, rank_idx):
+        """Load candidate ``rank_idx`` into ``picklistx/y``, ``indpicklist``, and ``gaplist``."""
+        pers, gaps = self.candidate_blocks[rank_idx]
+        self.picklistx = []
+        self.picklisty = []
+        self.indpicklist = []
+        for per in pers:
+            ind = int(np.argmin(np.abs(per - 1.0 / self.good_freq)))
+            self.picklistx.append(float((1.0 / self.good_freq)[ind]))
+            self.picklisty.append(float(self.good_amp[ind]))
+            self.indpicklist.append(ind)
+        self.gaplist = list(gaps)
+
     def _prepare_data(self):
         '''
         Prepare all the data and create the periodograms. Many new variables are added to self here.
@@ -498,8 +556,10 @@ class InteractivePatternPlotter:
         None.
 
         '''
-        # get lists of selected periods and gaps
-        if self.amigo_res.obsstar is not None:
+        # parse candidate blocks if an .amigo file exists
+        self.candidate_blocks = self._parse_amigo_blocks(self.amigo_res.pattern_path)
+        self.cand_rank = 0
+        if not self.candidate_blocks and self.amigo_res.obsstar is not None:
             self.picklistx = list(self.amigo_res.split_periods[0].value)
             self.picklisty = list(self.amigo_res.split_ampls[0])
             self._create_gap_list()
@@ -557,7 +617,9 @@ class InteractivePatternPlotter:
         else:
             self.harm_pred_P = None
 
-        if len(self.picklistx) > 0:
+        if self.candidate_blocks:
+            self._apply_candidate_block(0)
+        elif len(self.picklistx) > 0:
             # for every picked period find the closest macthing pre-whitened frequency
             for i, per in enumerate(self.picklistx):
                 ind = np.argmin(np.abs(per - 1 / self.good_freq))
@@ -620,6 +682,71 @@ class InteractivePatternPlotter:
         # plt.xlim(permin.value, permax.value)
         self.fig.canvas.draw()
 
+    def _plot_echelle(self):
+        """Plot the clickable stretched TAR echelle diagram on ``self.ax_ech``."""
+        self._clear_ax(self.ax_ech)
+        self.ech_scatter = None
+        self.ech_to_good_idx = np.array([], dtype=int)
+
+        frot = getattr(self.amigo_res, 'frot', None)
+        pi0 = getattr(self.amigo_res, 'Pi0', None)
+        if frot is None or pi0 is None or not np.isfinite(frot) or not np.isfinite(pi0) or pi0 <= 0:
+            self.ax_ech.text(
+                0.5, 0.5, 'Run AMiGO or load summary\nto view TAR Échelle',
+                ha='center', va='center', transform=self.ax_ech.transAxes, color='0.45',
+            )
+            self.ax_ech.set_xlim(-0.5, 0.5)
+            return
+
+        kval, mval = 0, 1
+        if getattr(self.amigo_res, 'modes', None):
+            kval = int(self.amigo_res.modes[0].kval)
+            mval = int(self.amigo_res.modes[0].mval)
+        elif getattr(self.amigo_res, 'amigo_kwarg', None):
+            try:
+                kw = ast.literal_eval(self.amigo_res.amigo_kwarg)
+                kval = int(kw.get('kval', 0))
+                mval = int(kw.get('mval', 1))
+            except Exception:
+                pass
+
+        if self._tar_eval is None:
+            self._tar_eval = GyreTarEvaluator()
+
+        peq = _p_eq(self.good_freq, float(frot), kval, mval, self._tar_eval)
+        valid = np.isfinite(peq) & (peq > 0)
+        if not np.any(valid):
+            self.ax_ech.set_xlim(-0.5, 0.5)
+            return
+
+        self.ech_to_good_idx = np.where(valid)[0]
+        order_y = peq[valid] / float(pi0)
+        alpha = float(self.amigo_res.alpha) if getattr(self.amigo_res, 'alpha', None) is not None else 0.0
+        phase_x = np.mod(order_y - alpha + 0.5, 1.0) - 0.5
+
+        self.ax_ech.axvspan(-0.05, 0.05, color='orange', alpha=0.14, zorder=0)
+        self.ax_ech.axvline(0.0, color='darkorange', ls='--', lw=1.2, zorder=1)
+
+        snr_valid = self.snr[~self.h_bool][valid]
+        self.ech_scatter = self.ax_ech.scatter(
+            phase_x, order_y, s=28, c=snr_valid, cmap='bwr', vmin=0, vmax=self.snr_thresh,
+            alpha=0.8, picker=True, pickradius=5, zorder=2,
+        )
+
+        sel_mask = np.isin(self.ech_to_good_idx, self.indpicklist)
+        if np.any(sel_mask):
+            self.ax_ech.scatter(
+                phase_x[sel_mask], order_y[sel_mask], s=80,
+                facecolors='none', edgecolors='g', linewidths=2.0, zorder=4,
+            )
+            y_lo = max(0.0, float(np.min(order_y[sel_mask])) - 3.0)
+            y_hi = float(np.max(order_y[sel_mask])) + 3.0
+            self.ax_ech.set_ylim(y_lo, y_hi)
+
+        self.ax_ech.set_xlim(-0.5, 0.5)
+        self.ax_ech.set_xlabel(r'$(P_{\rm eq}/\Pi_0 - \alpha_g)\ \mathrm{mod}\ 1$')
+        self.ax_ech.set_ylabel(r'$P_{\rm eq}/\Pi_0$')
+
     def _plot_chi2_space_live(self):
         '''
         Plot the chi^2 landescape after an AMiGO run.
@@ -629,8 +756,6 @@ class InteractivePatternPlotter:
         None.
 
         '''
-        self._clear_ax(self.ax_frot)
-        self._clear_ax(self.ax_pi0)
         self._clear_ax(self.ax_chi)
 
         # make chisq landscape
@@ -648,20 +773,6 @@ class InteractivePatternPlotter:
 
         chi2_plot = np.r_[self.amigo_res.chi2_full <=
                           np.amin(self.amigo_res.chi2_full) * redchi2_cutoff]
-
-        # plot samples
-        self.ax_frot.semilogy(self.amigo_res.sample['f_rot'][chi2_plot],
-                              self.amigo_res.chi2_full[chi2_plot], 'k.')
-        self.ax_frot.set_xlabel(r'$\sf f_{\sf rot}$ ($\sf d^{-1}$)')
-        self.ax_frot.xaxis.set_label_position('top')
-        self.ax_frot.set_ylabel(r'$\chi^2$')
-
-        self.ax_pi0.semilogy(self.amigo_res.sample['Pi0'][chi2_plot],
-                             self.amigo_res.chi2_full[chi2_plot], 'k.')
-        # self.ax_pi0.set_xlim(np.nanmin(self.amigo_res.sample['Pi0'][chi2_plot]),
-        #                      np.nanmax(self.amigo_res.sample['Pi0'][chi2_plot]))
-        self.ax_pi0.set_xlabel(r'$\sf \Pi_{\sf 0}$ (s)')
-        self.ax_pi0.set_ylabel(r'$\chi^2$')
 
         # calculate confidence intervals
         levels = []
@@ -926,11 +1037,13 @@ class InteractivePatternPlotter:
         '''
         # left click on pg axis: select periods.
         if event.inaxes == self.ax_pg and event.button == 1:
+            self.was_adjusted = True
             self.picklistx.append(event.xdata)
             self.picklisty.append(event.ydata)
             self._update_plot()
         # right click on pg axis: add gap
         elif event.inaxes == self.ax_pg and event.button == 3:
+            self.was_adjusted = True
             self.gaplist.append(event.xdata)
             self._update_plot()
 
@@ -951,6 +1064,7 @@ class InteractivePatternPlotter:
         # if right right click in main panel
         if (event.button == 3 and event.inaxes == self.ax_pg
                 and event.inaxes.get_navigate_mode() is None):
+            self.was_adjusted = True
 
             print(self.ax_pg.get_navigate_mode())
             print(f"Right click at coordinates: ({event.xdata}, {event.ydata})")
@@ -990,10 +1104,14 @@ class InteractivePatternPlotter:
         '''
         print('clicked')
 
-        ind = event.ind[0]
+        if event.artist is getattr(self, 'pg_scatter', None):
+            ind = int(event.ind[0])
+        elif event.artist is getattr(self, 'ech_scatter', None):
+            ind = int(self.ech_to_good_idx[int(event.ind[0])])
+        else:
+            return
 
         print('onpick scatter:', ind, 1/self.good_freq[ind], self.good_amp[ind])
-        ind = int(ind)
         pickedx = float(1 / self.good_freq[ind])
         pickedy = float(self.good_amp[ind])
         if ind in self.indpicklist:
@@ -1005,6 +1123,7 @@ class InteractivePatternPlotter:
             self.picklistx.append(pickedx)
             self.picklisty.append(pickedy)
 
+        self.was_adjusted = True
         self._update_plot()
 
     def _submit(self, _):
@@ -1029,6 +1148,7 @@ class InteractivePatternPlotter:
         # fitting is happening here
         self._run_and_save_amigo(command)
         self.fitted = True
+        self.was_adjusted = True
 
         # update plots
         self._update_plot()
@@ -1054,7 +1174,42 @@ class InteractivePatternPlotter:
         # write to pass list and close
         with open(self.pattern_path + self.pass_list_name, 'a+', encoding="utf-8") as f:
             f.write(f'{self.star_data.TIC} \n')
+        self._record_vetting_status('pass')
         plt.close(self.fig)
+
+    def _record_vetting_status(self, status):
+        """Upsert a structured vetting row to ``vetting_summary.csv``."""
+        vet_path = Path(self.pattern_path) / self.vetting_csv_name
+        kw = {}
+        if getattr(self.amigo_res, 'amigo_kwarg', None):
+            try:
+                kw = ast.literal_eval(self.amigo_res.amigo_kwarg)
+            except Exception:
+                kw = {}
+        periods_str = ';'.join(f'{float(p):.8f}' for p in sorted(self.picklistx))
+        row = {
+            'tic': int(self.star_data.TIC),
+            'status': status,
+            'adjusted': bool(self.was_adjusted),
+            'frot': getattr(self.amigo_res, 'frot', None),
+            'frot_e': getattr(self.amigo_res, 'frot_e', None),
+            'Pi0': getattr(self.amigo_res, 'Pi0', None),
+            'Pi0_e': getattr(self.amigo_res, 'Pi0_e', None),
+            'alpha': getattr(self.amigo_res, 'alpha', None),
+            'chi2_min': getattr(self.amigo_res, 'chi_sq', None),
+            'kval': kw.get('kval', None),
+            'mval': kw.get('mval', None),
+            'n_modes': len(self.picklistx),
+            'periods_d': periods_str,
+        }
+        new_df = pd.DataFrame([row])
+        if vet_path.exists():
+            old_df = pd.read_csv(vet_path)
+            old_df = old_df[old_df['tic'].astype(int) != int(self.star_data.TIC)]
+            out_df = pd.concat([old_df, new_df], ignore_index=True)
+        else:
+            out_df = new_df
+        out_df.to_csv(vet_path, index=False)
 
     def _button_click_reset(self, _):
         '''
@@ -1074,6 +1229,7 @@ class InteractivePatternPlotter:
         self.indpicklist = []
         self.gaplist = []
         self.fitted = False
+        self.was_adjusted = True
 
         # replot
         self._update_plot()
@@ -1093,6 +1249,7 @@ class InteractivePatternPlotter:
         # write to softfail list and close
         with open(self.pattern_path + self.softfail_list_name, 'a+', encoding="utf-8") as f:
             f.write(f'{self.star_data.TIC} \n')
+        self._record_vetting_status('soft_fail')
         plt.close(self.fig)
 
     def _button_click_fail(self, _):
@@ -1110,6 +1267,7 @@ class InteractivePatternPlotter:
         # write to fail list and close
         with open(self.pattern_path + self.fail_list_name, 'a+', encoding="utf-8") as f:
             f.write(f'{self.star_data.TIC} \n')
+        self._record_vetting_status('fail')
         plt.close(self.fig)
 
     def _flash_button(self, button):
@@ -1182,6 +1340,7 @@ class InteractivePatternPlotter:
 
         # add star_data to self
         self.star_data = star_data
+        self.was_adjusted = False
 
         # get prev amigo results if available
         self.amigo_res = AMiGO_data(self.star_data.TIC, res_path=self.pattern_path)
@@ -1204,12 +1363,18 @@ class InteractivePatternPlotter:
         # plot the periodogram and picked periods
         if self.amigo_res.obsstar is not None:
             self.fitted = True
+            if self.amigo_res.modes is None and self.amigo_res.amigo_res_df is not None:
+                self._init_modes_from_summary()
 
         self._update_plot()
 
-        # set axis limits
-        self.ax_pg.set_ylim(0, max(self.good_amp) * 1.1)
-        self.ax_pg.set_xlim(0, min([max(1 / self.good_freq), 2]))
+        # set axis limits (zoom to pattern if loaded, else full view)
+        self._full_pg_xlim = (0.0, float(min([max(1 / self.good_freq), 2])))
+        self._full_pg_ylim = (0.0, float(max(self.good_amp) * 1.1))
+        self.ax_pg.set_ylim(*self._full_pg_ylim)
+        self.ax_pg.set_xlim(*self._full_pg_xlim)
+        self.ax_psp.set_xlim(*self._full_pg_xlim)
+        self._zoom_to_pattern()
 
         # plot LC before fitting
         self._plot_lc()
@@ -1229,6 +1394,17 @@ class InteractivePatternPlotter:
         self.button_softfail = self._create_button([0.2, 0.89, 0.1, 0.1], 'Soft fail', 'orange',
                                                    'moccasin', self._button_click_softfail)
 
+        n_cands = max(1, len(self.candidate_blocks))
+        self.button_next_cand = self._create_button(
+            [0.31, 0.89, 0.08, 0.045], f'Cand 1/{n_cands}', 'lightgray', 'gainsboro',
+            self._button_click_next_cand,
+        )
+
+        self.button_reset_zoom = self._create_button(
+            [0.61, 0.89, 0.08, 0.045], 'Reset Zoom', 'lightgray', 'gainsboro',
+            self._button_click_reset_zoom,
+        )
+
         self.button_reset = self._create_button([0.7, 0.89, 0.1, 0.1], 'Reset', 'cornflowerblue',
                                                 'powderblue', self._button_click_reset)
 
@@ -1238,9 +1414,78 @@ class InteractivePatternPlotter:
 
         plt.show(block=True)
 
+    def _zoom_to_pattern(self):
+        """Zoom ``ax_pg`` and ``ax_psp`` around the currently selected pattern."""
+        if not self.picklistx:
+            return
+        p_min, p_max = min(self.picklistx), max(self.picklistx)
+        pad = max(0.05, 0.25 * (p_max - p_min))
+        lo = max(0.0, p_min - pad)
+        hi = p_max + pad
+        self.ax_pg.set_xlim(lo, hi)
+        self.ax_psp.set_xlim(lo, hi)
+
+    def _button_click_reset_zoom(self, _):
+        """Reset ``ax_pg`` and ``ax_psp`` to the full periodogram range."""
+        self.ax_pg.set_xlim(*self._full_pg_xlim)
+        self.ax_pg.set_ylim(*self._full_pg_ylim)
+        self.ax_psp.set_xlim(*self._full_pg_xlim)
+        self.fig.canvas.draw()
+
+    def _button_click_next_cand(self, _):
+        """Cycle through candidate patterns saved in ``TIC<tic>_spacings.amigo``."""
+        if len(self.candidate_blocks) <= 1:
+            return
+        self.cand_rank = (self.cand_rank + 1) % len(self.candidate_blocks)
+        self._apply_candidate_block(self.cand_rank)
+        df = self.amigo_res.amigo_res_df
+        if df is not None and self.cand_rank < len(df):
+            row = df.iloc[self.cand_rank]
+            self.amigo_res.Pi0 = float(row['Pi0'])
+            self.amigo_res.Pi0_e = float(row['Pi0_e'])
+            self.amigo_res.frot = float(row['frot'])
+            self.amigo_res.frot_e = float(row['frot_e'])
+            self.amigo_res.alpha = float(row['alpha'])
+            self.amigo_res.chi_sq = float(row['chi2_min'])
+            self.amigo_res.amigo_kwarg = row['amigo_command']
+            if isinstance(self.amigo_res.amigo_kwarg, str):
+                self.text_box.set_val(self.amigo_res.amigo_kwarg)
+            self._init_modes_from_summary()
+        self.was_adjusted = self.cand_rank != 0
+        self.button_next_cand.label.set_text(f'Cand {self.cand_rank + 1}/{len(self.candidate_blocks)}')
+        self._zoom_to_pattern()
+        self._update_plot()
+
+    @staticmethod
+    def _resolve_default_gyre_dir():
+        config_file = files(amigo).joinpath('../defaults/config.dat')
+        gyre_dir = ''
+        with open(config_file, 'r', encoding='utf-8') as file:
+            for line in file:
+                if line.split('=')[0].strip() == 'gyre_dir':
+                    gyre_dir = line.split('=')[1].split('#')[0].strip()
+                    break
+        if gyre_dir.startswith('$'):
+            gyre_dir = os.path.expandvars(gyre_dir)
+        return gyre_dir
+
+    def _init_modes_from_summary(self):
+        """Initialize ``self.amigo_res.modes`` from saved summary so the live pattern overlays on open."""
+        try:
+            kw = ast.literal_eval(self.amigo_res.amigo_kwarg) if self.amigo_res.amigo_kwarg else {}
+            kval = int(kw.get('kval', 0))
+            mval = int(kw.get('mval', 1))
+            gyre_dir = self.amigo_res.gyre_dir
+            if not isinstance(gyre_dir, str) or not gyre_dir.strip() or gyre_dir == 'nan':
+                gyre_dir = self._resolve_default_gyre_dir()
+            if gyre_dir:
+                self.amigo_res.modes = [gravity_modes(gyre_dir, kval=kval, mval=mval)]
+        except Exception as exc:
+            print(f'Could not preload AMiGO modes from summary: {exc}')
+
     def predict_pattern(self, frot_bnd=[0, 2.5, 0.005], Pi0_bnd=[2300, 5600, 100],
                         kval=0, mval=1, nthreads=1,
-                        gyre_dir=None, method=None, diagnostic=None, use_sequence=None,
+                        gyre_dir=None, method=None, diagnostic='frequency', use_sequence=False,
                         sig_sampling=None, grid_scaling=None, cvg_rate=None):
         '''
         Since AMiGO does not has a proper Python interface, we have to make it our own. This

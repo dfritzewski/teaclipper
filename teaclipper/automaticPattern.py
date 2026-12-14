@@ -1109,7 +1109,10 @@ def export_amigo_file(
         stop_all = peaks.stopcrit[cand.matched_indices]
 
         order = np.argsort(per_all)
-        for idx in order:
+        n_sorted = [cand.matched_n[i] for i in order]
+        for pos, idx in enumerate(order):
+            if pos > 0 and abs(n_sorted[pos] - n_sorted[pos - 1]) > 1:
+                lines.append("--\t--\t--\t--\t--\t--\t--")
             lines.append(
                 f"{per_all[idx]:15.10f} "
                 f"{e_per_all[idx]:15.10f} "
@@ -1123,6 +1126,54 @@ def export_amigo_file(
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path
+
+
+def export_modelling_summary(
+    candidates: Union[PatternCandidate, Sequence[PatternCandidate]],
+    tic: int,
+    output_dir: Union[str, Path],
+    gyre_dir: str = "",
+) -> Path:
+    """
+    Write ``TIC<tic>_modelling_summary.csv`` in the format expected by
+    :class:`teaclipper.interactiveAmigo.AMiGO_data` so the GUI opens with the
+    automated solution(s) and bracketed ``amigo_command`` pre-filled.
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = out_dir / f"TIC{tic}_modelling_summary.csv"
+
+    cand_list = [candidates] if isinstance(candidates, PatternCandidate) else list(candidates)
+    cols = ["frot", "frot_e", "Pi0", "Pi0_e", "alpha", "chi2_min", "amigo_command", "gyre_dir"]
+    rows = []
+    for cand in cand_list:
+        frot_lo = round(max(0.0, cand.f_rot - 0.15), 3)
+        frot_hi = round(cand.f_rot + 0.15, 3)
+        pi0_lo = int(max(500, round(cand.pi_0 - 400, -1)))
+        pi0_hi = int(round(cand.pi_0 + 400, -1))
+        amigo_cmd = repr({
+            "frot_bnd": [frot_lo, frot_hi, 0.005],
+            "Pi0_bnd": [pi0_lo, pi0_hi, 10],
+            "kval": int(cand.k),
+            "mval": int(cand.m),
+            "nthreads": 16,
+        })
+        rows.append({
+            "frot": cand.f_rot,
+            "frot_e": 0.0,
+            "Pi0": cand.pi_0,
+            "Pi0_e": 0.0,
+            "alpha": cand.alpha_g,
+            "chi2_min": cand.chi2_red,
+            "amigo_command": amigo_cmd,
+            "gyre_dir": gyre_dir,
+        })
+
+    with summary_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(rows)
+    return summary_path
 
 
 METADATA_COLUMNS = [
@@ -1607,7 +1658,7 @@ def run_pattern_finder(
     dict mapping tic (int) -> list of accepted PatternCandidate objects.
     """
     base_path = Path(base_dir)
-    amigo_root = base_path / f"{amigo_root_prefix}_{red_name}"
+    amigo_root = base_path / f"{amigo_root_prefix}{red_name}"
     summary_csv = amigo_root / "all_stars_pattern_metadata.csv"
 
     tar_eval = GyreTarEvaluator(gyre_path=gyre_path)
@@ -1650,6 +1701,7 @@ def run_pattern_finder(
         star_out_dir = amigo_root / f"TIC{tic}"
         amigo_file = star_out_dir / f"TIC{tic}_spacings.amigo"
         export_amigo_file(patterns, peaks, amigo_file)
+        export_modelling_summary(patterns, tic, star_out_dir, gyre_dir=str(gyre_path or ""))
         save_metadata_summary(patterns, peaks, red_name, amigo_file, summary_csv, tar_eval)
 
         if make_plots:
