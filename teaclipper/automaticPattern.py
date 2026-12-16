@@ -86,7 +86,7 @@ def resolve_star_shadow_file(
     # Primary expected folder name from standard pipeline structure
     candidate_dirs = [sts_red_dir / f"lc_tic{tic}_corrected_stitched_analysis"]
     # Fallback glob in case light-curve prefix varies slightly
-    candidate_dirs.extend(sorted(sts_red_dir.glob(f"*tic{tic}*_analysis")))
+    candidate_dirs.extend(sorted(sts_red_dir.glob(f"*tic{tic}_*_analysis")))
 
     for analysis_dir in candidate_dirs:
         if analysis_dir.is_dir():
@@ -97,7 +97,7 @@ def resolve_star_shadow_file(
 
     # Secondary check: file directly inside STS/<red_name>/
     for ext in ("*.hdf5", "*.h5"):
-        matches = sorted(sts_red_dir.glob(f"*tic{tic}*{ext[1:]}"))
+        matches = sorted(sts_red_dir.glob(f"*tic{tic}_*{ext[1:]}"))
         if matches:
             return matches[0]
 
@@ -672,7 +672,7 @@ def _track_ladder(
         tol = tol_init * (tol_final / tol_init) ** (it / max(n_iter - 1, 1))
         ns = np.array(sorted(sel))
         ds = delta[[sel[n] for n in ns]]
-        deg = int(np.clip(len(ns) // 5, 1, max_deg))
+        deg = int(np.clip(2 if len(ns) >= 6 else 1, 1, max_deg)) if len(ns) < 10 else int(np.clip(len(ns) // 5, 1, max_deg))
         n_c = ns.mean()
         coef = np.polyfit(ns - n_c, ds, min(deg, len(ns) - 2), w=g[[sel[n] for n in ns]])
         n_lo, n_hi = ns.min(), ns.max()
@@ -1073,7 +1073,7 @@ def find_period_spacing_patterns(
     min_period: float = 0.1,
     n_centres: int = 3,
     n_seed_peaks: int = 12,
-    pi0_bounds: Tuple[float, float] = (2900.0, 6000.0),
+    pi0_bounds: Tuple[float, float] = (3000.0, 6000.0),
     n_max: int = 120,
     max_span: int = 50,
     min_fill: float = 0.3,
@@ -1089,6 +1089,7 @@ def find_period_spacing_patterns(
     prior_nsigma: float = 2.0,
     res_tol: float = 0.1,
     rel_window: float = 0.25,
+    flag_combos: bool = True,
 ) -> List[PatternCandidate]:
     """
     Find (f_rot, Pi_0, alpha) ladders P_eq = Pi_0 (n + alpha) in the peak list restricted to the
@@ -1121,13 +1122,12 @@ def find_period_spacing_patterns(
 
     ``freq_match_tol`` is only used for flagging combination frequencies.
     """
-    flag_combinations_and_harmonics(peaks, tol=freq_match_tol)
+    if flag_combos:
+        flag_combinations_and_harmonics(peaks, tol=freq_match_tol)
 
     in_g_regime = (1.0 / peaks.freq) > min_period
 
     clean_idx = np.where((~peaks.is_comb_or_harm) & in_g_regime)[0]
-    if len(clean_idx) < 3:
-        clean_idx = np.arange(len(peaks.freq))
     if len(clean_idx) < 3:
         return []
 
@@ -1177,10 +1177,12 @@ def find_period_spacing_patterns(
             continue
         f_rot_grid = np.arange(f_lo, f_hi, f_rot_step)
 
-        grid = _rayleigh_candidates(
-            freq[seeds], np.sqrt(peaks.snr[seeds]), tar_eval, k, m,
-            f_rot_grid, pi0_grid, n_grid_candidates,
-        )
+        grid = _rayleigh_candidates(freq[seeds], np.sqrt(peaks.snr[seeds]), tar_eval, k, m,
+                                    f_rot_grid, pi0_grid, n_grid_candidates,)
+        if len(seeds) > 6:
+            grid += _rayleigh_candidates(freq[seeds[:6]], np.sqrt(peaks.snr[seeds[:6]]), tar_eval, k, m,
+                                         f_rot_grid, pi0_grid, n_grid_candidates // 2,)
+
 
         # the Rayleigh statistic is also maximal at Pi_0 / 2; always score the 2 Pi_0 alias head to head
         proposals = list(grid)
@@ -1198,16 +1200,6 @@ def find_period_spacing_patterns(
             if all(cand.score > c.score for c in overlapping):
                 found = [c for c in found if c not in overlapping] + [cand]
 
-    # g_clean = clean_idx[(1.0 / peaks.freq[clean_idx]) > min_period]
-    # if len(g_clean) > 0:
-    #     top4 = set(int(i) for i in g_clean[np.argsort(peaks.amp[g_clean])[::-1][:4]])
-    #     max_g_amp = float(np.max(peaks.amp[g_clean]))
-    #     found = [
-    #         c for c in found
-    #         if top4.intersection(c.matched_indices)
-    #         and float(np.max(peaks.amp[c.matched_indices])) >= 0.25 * max_g_amp
-    #     ]
-
     if not found and use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1):
         return find_period_spacing_patterns(
             peaks, tar_eval, k=k, m=m, period_window=period_window, min_period=min_period,
@@ -1215,7 +1207,7 @@ def find_period_spacing_patterns(
             max_span=max_span, min_fill=min_fill, f_rot_bounds=f_rot_bounds, f_rot_step=f_rot_step,
             pi0_step=pi0_step, n_grid_candidates=n_grid_candidates, tol_final=tol_final,
             min_modes=min_modes, freq_match_tol=freq_match_tol, top_k_results=top_k_results,
-            use_frot_prior=False, res_tol=res_tol, rel_window=rel_window,
+            use_frot_prior=False, res_tol=res_tol, rel_window=rel_window, flag_combos=flag_combos,
         )
 
 
@@ -1377,6 +1369,33 @@ def _refine_candidate(
     if score <= 0:
         return None
 
+    fill_frac = float(len(ns)) / float(ns[-1] - ns[0] + 1)
+
+    # Allow Pi_0 in 3000..3400 s only for dense, multi-mode (0, 1) sequences
+    if pi0 < 3400.0:
+        if not (len(ns) >= 6 and fill_frac >= 0.80 and score >= 13.5):
+            return None
+
+    # Block very sparse 4-mode ladders (e.g. TIC 65171693 with 4 modes across 8 orders)
+    if len(ns) == 4 and fill_frac < 0.51:
+        return None
+
+    # Local peak anchoring: if the ladder misses the global top-3 peaks, require it to
+    # include a peak at least 50% as strong as the dominant peak in its own frequency band.
+    if k >= 0:
+        in_g = np.where(~not_g_mode)[0]
+        ref_idx = in_g if len(in_g) > 0 else np.arange(len(freq))
+        top3_g = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
+        top3_in_ladder = top3_g.issubset(idx_sorted.tolist())
+
+        if not top3_in_ladder:
+            pad = 1.5 * float(np.median(np.abs(np.diff(matched_freqs))))
+            in_band = (~not_g_mode) & (freq >= matched_freqs.min() - pad) & (freq <= matched_freqs.max() + pad)
+            if np.any(in_band):
+                local_max = float(np.max(peaks.amp[in_band]))
+                if float(np.max(peaks.amp[idx_sorted])) < 0.50 * local_max:
+                    return None
+
     # Reject narrow prewhitening/grass packets clustered around one dominant peak
     # when stronger g-mode peaks exist elsewhere in the spectrum.
     if k >= 0:
@@ -1402,6 +1421,12 @@ def _refine_candidate(
                     min_res_span = max(min_res_span, 8.5)
                 if res_span < min_res_span:
                     return None
+        elif k >= 0 and peaks.freq_res is not None and peaks.freq_res > 0:
+            res_span = float(matched_freqs.max() - matched_freqs.min()) / peaks.freq_res
+            abs_min_span = 7.0 if (pi0 < 3800.0 and int(ns[0]) >= 30) else 5.0
+            if res_span < abs_min_span:
+                return None
+
 
     ns = np.array(sorted(ladder))
     idx = np.array([ladder[n] for n in ns])
@@ -1501,9 +1526,21 @@ def find_star_patterns(
     if len(peaks.freq) < 3:
         return []
 
+    flag_combinations_and_harmonics(peaks, tol=freq_match_tol)
+
+    base_kwargs = dict(finder_kwargs)
+    for reserved in ("k", "m", "freq_match_tol", "top_k_results", "flag_combos"):
+        base_kwargs.pop(reserved, None)
+
     # ------------------------------------------------------------------
     # Stage 1: Rank-1 search — (0, 1) first, then strictly gated fallbacks
     # ------------------------------------------------------------------
+    in_g = np.where((1.0 / peaks.freq) > finder_kwargs.get("min_period", 0.1))[0]
+    ref_idx = in_g if len(in_g) > 0 else np.arange(len(peaks.freq))
+    top3_idx = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
+    max_g_amp = float(np.max(peaks.amp[ref_idx]))
+
+    # Stage 1: Rank-1 search — (0, 1) first, then strictly gated fallbacks
     for k, m in modes:
         cands = find_period_spacing_patterns(
             peaks,
@@ -1512,7 +1549,8 @@ def find_star_patterns(
             m=m,
             freq_match_tol=freq_match_tol,
             top_k_results=1,
-            **finder_kwargs,
+            flag_combos=False,
+            **base_kwargs,
         )
         if not cands:
             continue
@@ -1521,15 +1559,11 @@ def find_star_patterns(
         global_idx = [int(i) for i in best.matched_indices]
 
         if (k, m) == (0, 1):
-            in_g = np.where((1.0 / peaks.freq) > finder_kwargs.get("min_period", 0.1))[0]
-            ref_idx = in_g if len(in_g) > 0 else np.arange(len(peaks.freq))
-            top3_idx = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
             top3_all_matched = top3_idx.issubset(global_idx)
-            max_g_amp = float(np.max(peaks.amp[ref_idx]))
             amp_ratio = float(np.max(peaks.amp[global_idx])) / max(max_g_amp, 1e-12)
             if not top3_idx.intersection(global_idx) and amp_ratio < 0.25:
                 continue
-            min_rank1_score = 6.0 if top3_all_matched else 8.0
+            min_rank1_score = 6.0 if top3_all_matched else 8.5
             if best.score < min_rank1_score:
                 continue
 
@@ -1538,6 +1572,7 @@ def find_star_patterns(
             if top3_all_matched or best.score >= 14.0:
                 claimed_indices.update(best.matched_indices)
                 break  # unambiguous (0, 1) anchor; move to locked secondary pass
+
         else:
             if not _passes_fallback_gate(best, peaks, global_idx):
                 continue
@@ -1563,7 +1598,7 @@ def find_star_patterns(
     ref = accepted[0]
     tried_modes = {(ref.k, ref.m)}
     sec_kwargs = {
-        **finder_kwargs,
+        **base_kwargs,
         "f_rot_bounds": (max(0.05, ref.f_rot - 0.05), ref.f_rot + 0.05),
         "pi0_bounds": (0.94 * ref.pi_0, 1.06 * ref.pi_0),
     }
@@ -1597,6 +1632,8 @@ def find_star_patterns(
             freq_res=peaks.freq_res,
         )
 
+        sub_peaks.is_comb_or_harm = peaks.is_comb_or_harm[unclaimed].copy()
+
         cands = find_period_spacing_patterns(
             sub_peaks,
             tar_eval,
@@ -1604,6 +1641,7 @@ def find_star_patterns(
             m=m,
             freq_match_tol=freq_match_tol,
             top_k_results=1,
+            flag_combos=False,
             **sec_kwargs,
         )
         if not cands:
@@ -1622,6 +1660,15 @@ def find_star_patterns(
         best.matched_indices = global_idx
         claimed_indices.update(best.matched_indices)
         accepted.append(best)
+
+    # Drop a weak N=4 (0, 1) seed that missed top-3 peaks unless Stage 2 found a strong companion
+    if accepted and accepted[0].k == 0 and accepted[0].m == 1:
+        r0 = accepted[0]
+        if (not top3_idx.issubset(r0.matched_indices)) and len(r0.matched_indices) < 5 and r0.score < 11.5:
+            if not any(c.score >= 13.0 for c in accepted[1:]):
+                accepted.pop(0)
+    if not accepted:
+        return []
 
     accepted.sort(key=lambda c: c.score, reverse=True)
     return accepted
@@ -2164,7 +2211,7 @@ def run_pattern_finder(
     amigo_root_prefix: str = "amigo_good",
     modes: Sequence[Tuple[int, int]] = PRIMARY_FALLBACK_MODES,
     secondary_modes: Sequence[Tuple[int, int]] = SECONDARY_LOCKED_MODES,
-    min_snr: float = 3.0,
+    min_snr: float = 5.0,
     freq_match_tol: float = 0.005,
     make_plots: bool = True,
     gyre_path: Optional[str] = None,
@@ -2240,6 +2287,7 @@ def run_pattern_finder(
             modes=modes,
             freq_match_tol=freq_match_tol,
             res_tol=res_tol,
+            secondary_modes=secondary_modes,
         )
         results_by_tic[tic] = patterns
 
@@ -2317,6 +2365,7 @@ def _process_single_star(
         modes=modes,
         freq_match_tol=freq_match_tol,
         res_tol=res_tol,
+        secondary_modes=secondary_modes,
     )
     if not patterns:
         return tic, [], peaks, None
@@ -2346,7 +2395,7 @@ def run_pattern_finder_parallel(
     amigo_root_prefix: str = "amigo_good",
     modes: Sequence[Tuple[int, int]] = PRIMARY_FALLBACK_MODES,
     secondary_modes: Sequence[Tuple[int, int]] = SECONDARY_LOCKED_MODES,
-    min_snr: float = 3.0,
+    min_snr: float = 5.0,
     freq_match_tol: float = 0.005,
     make_plots: bool = True,
     gyre_path: Optional[str] = None,
