@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass, field
 import os
@@ -28,6 +29,24 @@ AMIGO_DELIMITER = (
 )
 
 TicInput = Union[int, float, str, Iterable[Union[int, float, str]]]
+
+
+
+PRIMARY_FALLBACK_MODES = [
+(0, 1),   # primary: prograde dipole (standard gate)
+(-2, 1),  # fallback: even Rossby mode (strict gate)
+(0, 2),   # fallback: prograde sectoral quadrupole (strict gate)
+(1, 0),   # fallback: zonal dipole l=1, m=0 (strict gate)
+]
+
+SECONDARY_LOCKED_MODES = [
+    (0, 1),   # prograde dipole (if rank-1 was non-dipole)
+    (-2, 1),  # even Rossby mode
+    (0, 2),   # prograde sectoral quadrupole
+    (1, 0),   # zonal dipole (l=1, m=0)
+    (1, 1),   # prograde tesseral quadrupole (l=2, m=+1)
+    (2, 0),   # zonal quadrupole (l=2, m=0)
+]
 
 
 # =============================================================================
@@ -220,7 +239,6 @@ def load_light_curve(
     root = Path(lc_dir) if lc_dir is not None else Path(base_dir) / "TU"
     path = root / f"stitched{red_name}" / f"lc_tic{tic}_corrected_stitched_detrended.csv"
     if not path.exists():
-        print('not found')
         return None
     data = np.genfromtxt(path, delimiter=",", names=True)
     t, flux = np.asarray(data["time"], dtype=float), np.asarray(data["flux"], dtype=float)
@@ -258,7 +276,7 @@ def amplitude_spectrum(
 
 
 def merge_unresolved_peaks(
-    peaks: "PeakList", merge_res: float = 0.5, merge_sigma: float = 0.1
+    peaks: "PeakList", merge_res: float = 0.5, merge_sigma: float = 0.0
 ) -> "PeakList":
     """
     Replace groups of peaks that lie within ``merge_res`` / T_coh of each other by one mode.
@@ -605,9 +623,9 @@ def _track_ladder(
     grow: int = 2,
     max_gap: int = 3,
     amp_factor: Optional[np.ndarray] = None,
-    tol_gain: float = 0.3,
+    tol_gain: float = 1.8,
     sigma_z: float = 3.0,
-    tol_cap: float = 0.15,
+    tol_cap: float = 0.07,
     max_phase_dev: float = 0.15,
     max_deg: int = 6,
 ) -> Dict[int, int]:
@@ -668,9 +686,19 @@ def _track_ladder(
         curve = curve + np.where(n_near > n_hi, 0.5 * slope_hi * (n_near - n_hi), 0.0)
 
         dev = np.abs(delta - curve)
-        tol_i = np.minimum(np.maximum(tol * pi0 * g_tol, sigma_z * sigma), tol_cap * pi0)
+        g_tol_it = g_tol.copy()
+        strong = g >= 1.5
+        if np.any(strong):
+            near_gap = np.array(
+                [any((int(nn) + d) not in sel for d in (-1, 0, 1)) for nn in n_near],
+                dtype=bool,
+            )
+            g_tol_it = np.where(strong & near_gap, g_tol_it * 1.35, g_tol_it)
+
+        tol_i = np.minimum(np.maximum(tol * pi0 * g_tol_it, sigma_z * sigma), tol_cap * pi0)
         in_range = (n_near >= n_lo - grow) & (n_near <= n_hi + grow)
         new = _largest_cluster(best_per_order(in_range & on_ridge & (dev <= tol_i), dev), max_gap)
+
         if len(new) < 3:
             break
         sel = new
@@ -688,6 +716,7 @@ def _polish_solution(
     tar_eval,
     f_rot_halfwidth: float = 0.05,
     w: Optional[np.ndarray] = None,
+    f_rot_bounds: Optional[Tuple[float, float]] = None,
 ) -> Tuple[float, float, float, float]:
     """Fit f_rot, Pi_0, alpha to the matched modes (straight-ladder fit in P_eq)."""
     def fit(f_rot: float) -> Tuple[float, float, float, float]:
@@ -701,6 +730,15 @@ def _polish_solution(
 
     lo = max(1e-3, f_rot0 - f_rot_halfwidth)
     hi = f_rot0 + f_rot_halfwidth
+    if f_rot_bounds is not None:
+        lo = max(lo, f_rot_bounds[0])
+        hi = min(hi, f_rot_bounds[1])
+    if hi <= lo:
+        rms, f_rot, pi0, icpt = fit(f_rot0)
+        alpha = float((icpt / pi0) % 1.0)
+        return f_rot, pi0, alpha, rms
+
+
     def objective(x: float) -> float:
         rms = fit(x)[0]
         return rms if np.isfinite(rms) else 1e12
@@ -713,6 +751,182 @@ def _polish_solution(
     return f_rot, pi0, alpha, rms
 
 
+# def _ladder_score(
+#     n_matched: Dict[int, int],
+#     peq: np.ndarray,
+#     pi0: float,
+#     alpha: float,
+#     tol_final: float,
+#     weights: np.ndarray,
+#     snr: Optional[np.ndarray] = None,
+#     amp: Optional[np.ndarray] = None,
+#     amp_factor: Optional[np.ndarray] = None,
+#     detect_prob: float = 0.85,
+#     sigma_peq: Optional[np.ndarray] = None,
+#     sigma_z: float = 3.0,
+#     tol_cap: float = 0.15,
+# ) -> float:
+#     """
+#     Log-likelihood ratio of "pattern" vs "chance alignment": every matched order
+#     contributes ln(q / p), every empty order between the first and last match
+#     ln((1 - q) / (1 - p)), where p is the probability that an unrelated peak falls inside
+#     the tolerance window of an order (Poisson probability from the local density of peaks in P_eq;
+#     it approaches 1 for wide windows in dense regions, which then earn no credit). Peaks with a
+#     large P_eq uncertainty (``sigma_peq``) have wider windows, hence larger p and less credit.
+#     """
+#     n_all = np.array(sorted(n_matched))
+#     n_lo, n_hi = n_all.min(), n_all.max()
+#     n_real = peq / pi0 - alpha
+#     ok = np.isfinite(n_real)
+
+#     if sigma_peq is None:
+#         tol_j = np.full(len(peq), tol_final)
+#     else:
+#         tol_j = np.clip(sigma_z * np.nan_to_num(sigma_peq) / pi0, tol_final, tol_cap)
+#     tol_j = np.maximum(tol_j, tol_final)
+
+#     # Reference amplitude of the top modes in this ladder
+#     if amp is not None and len(n_matched) > 0:
+#         matched_amps = np.sort(amp[list(n_matched.values())])[::-1]
+#         ref_amp = float(np.median(matched_amps[: min(3, len(matched_amps))]))
+#     else:
+#         ref_amp = 0.0
+
+#     llr = 0.0
+#     for n in range(int(n_lo), int(n_hi) + 1):
+#         # Local peak density within +/- 3 orders of n
+#         loc_mask = ok & (np.abs(n_real - n) <= 3.5)
+#         loc_span = min(n + 3.5, n_hi + 0.5) - max(n - 3.5, n_lo - 0.5)
+#         loc_dens = max(loc_mask.sum() / max(loc_span, 1.0), 1.0)
+#         width_loc = 2.0 * np.median(tol_j[loc_mask]) if loc_mask.any() else 2.0 * tol_final
+#         p_loc = float(np.clip(1.0 - np.exp(-loc_dens * min(width_loc, 1.0)), 1e-3, 0.95))
+
+#         if n in n_matched:
+#             j = n_matched[n]
+#             p_j = p_loc
+#             q_j = detect_prob
+#             if snr is not None:
+#                 dens_j = max((loc_mask & (snr >= snr[j])).sum() / max(loc_span, 1.0), 0.25)
+#                 g_j = 1.0 if amp_factor is None else amp_factor[j]
+#                 p_j = float(np.clip(1.0 - np.exp(-dens_j * min(2.0 * tol_j[j] * g_j, 1.0)), 1e-3, 0.99))
+#             # Penalize grass-level peaks (< 10% of the pattern's top modes)
+#             # if amp is not None and ref_amp > 0 and amp[j] < 0.15 * ref_amp and snr is not None:
+#             #     rel = amp[j] / (0.15 * ref_amp)
+#             #     if amp[j] < 0.04 * ref_amp:
+#             #         # Deep pre-whitening grass (>600x weaker in power than dominant mode)
+#             #         q_j = min(q_j * rel, 0.7 * p_j)
+#             #     else:
+#             #         # Genuine weak wing range (4% - 15%): only penalize if region is crowded
+#             #         crowding = max(0.0, loc_dens - 0.8)
+#             #         if crowding > 0.0:
+#             #             q_j = detect_prob / (1.0 + crowding * (1.0 - rel) * 4.0)
+
+#             llr += weights[j] * np.log(max(q_j, 1e-4) / p_j)
+#         else:
+#             llr += np.log((1.0 - detect_prob) / (1.0 - p_loc))
+#     return float(llr)
+
+
+# def _ladder_score(
+#     n_matched: Dict[int, int],
+#     peq: np.ndarray,
+#     pi0: float,
+#     alpha: float,
+#     tol_final: float,
+#     weights: np.ndarray,
+#     snr: Optional[np.ndarray] = None,
+#     amp_factor: Optional[np.ndarray] = None,
+#     detect_prob: float = 0.85,
+#     sigma_peq: Optional[np.ndarray] = None,
+#     sigma_z: float = 3.0,
+#     tol_cap: float = 0.15,
+# ) -> float:
+
+#     n_all = np.array(sorted(n_matched))
+#     n_lo, n_hi = n_all.min(), n_all.max()
+#     n_real = peq / pi0 - alpha
+#     ok = np.isfinite(n_real)
+#     in_range = ok & (n_real >= n_lo - 0.5) & (n_real <= n_hi + 0.5)
+#     density = max(in_range.sum() / (n_hi - n_lo + 1.0), 1.0)
+#     if sigma_peq is None:
+#         tol_j = np.full(len(peq), tol_final)
+#     else:
+#         tol_j = np.clip(sigma_z * np.nan_to_num(sigma_peq) / pi0, tol_final, tol_cap)
+#     tol_j = np.maximum(tol_j, tol_final)
+#     width_bar = 2.0 * np.median(tol_j[in_range]) if in_range.any() else 0.0
+#     p_chance = float(np.clip(1.0 - np.exp(-density * min(width_bar, 1.0)), 1e-3, 0.95))
+
+#     llr = 0.0
+#     span = n_hi - n_lo + 1.0
+#     for n in range(int(n_lo), int(n_hi) + 1):
+#         if n in n_matched:
+#             j = n_matched[n]
+#             p_j = p_chance
+#             if snr is not None:
+#                 # chance of an unrelated peak at least this strong inside this peak's tolerance window
+#                 dens_j = max((in_range & (snr >= snr[j])).sum() / span, 0.2)
+#                 g_j = 1.0 if amp_factor is None else amp_factor[j]
+#                 p_j = float(np.clip(1.0 - np.exp(-dens_j * min(2.0 * tol_j[j] * g_j, 1.0)), 1e-3, 0.99))
+#             llr += weights[j] * np.log(detect_prob / p_j)
+#         else:
+#             llr += np.log((1.0 - detect_prob) / (1.0 - p_chance))
+#     return float(llr)
+
+def _order_llrs(
+    n_matched: Dict[int, int],
+    peq: np.ndarray,
+    pi0: float,
+    alpha: float,
+    tol_final: float,
+    weights: np.ndarray,
+    u_rank: np.ndarray,
+    sigma_peq: Optional[np.ndarray] = None,
+    detect_prob: float = 0.80,
+    sig_glitch: float = 0.015,
+    gamma: float = 0.5,
+    sigma_z: float = 3.0,
+    tol_cap: float = 0.07,
+) -> Tuple[int, np.ndarray, np.ndarray]:
+    """Exact marked Poisson point-process per-order (n_lo, llrs, bayes) over [n_lo..n_hi]."""
+    ns = sorted(n_matched.keys())
+    n_lo, n_hi = int(ns[0]), int(ns[-1])
+    n_real = peq / pi0 - alpha
+    n_sorted = np.sort(n_real[np.isfinite(n_real)])
+
+    if sigma_peq is None:
+        tol_j = np.full(len(peq), tol_final, dtype=float)
+    else:
+        tol_j = np.clip(sigma_z * np.nan_to_num(sigma_peq) / pi0, tol_final, tol_cap)
+
+    n_grid = np.arange(n_lo, n_hi + 1, dtype=float)
+    if len(n_sorted) > 0:
+        left = np.searchsorted(n_sorted, n_grid - 3.5, side="left")
+        right = np.searchsorted(n_sorted, n_grid + 3.5, side="right")
+        span = np.minimum(n_grid + 3.5, n_sorted[-1] + 0.5) - np.maximum(n_grid - 3.5, n_sorted[0] - 0.5)
+        lam_grid = np.maximum((right - left) / np.maximum(span, 1.0), 0.25)
+    else:
+        lam_grid = np.full(len(n_grid), 0.25, dtype=float)
+
+    llrs = np.full(len(n_grid), np.log(1.0 - detect_prob), dtype=float)
+    bayes = np.zeros(len(n_grid), dtype=float)
+    inv_sqrt_2pi = 1.0 / np.sqrt(2.0 * np.pi)
+
+    for n, j in n_matched.items():
+        k = int(n) - n_lo
+        r = n_real[j] - n
+        sig = np.hypot(tol_j[j] / sigma_z, sig_glitch)
+        g = inv_sqrt_2pi / sig * np.exp(-0.5 * (r / sig) ** 2)
+        f1 = (1.0 - gamma) * (u_rank[j] ** (-gamma))
+        B = (g / lam_grid[k]) * f1
+        bayes[k] = B
+        llr_n = np.log((1.0 - detect_prob) + detect_prob * B)
+        if llr_n > 0.0:
+            llr_n *= weights[j]
+        llrs[k] = llr_n
+
+    return n_lo, llrs, bayes
+
+
 def _ladder_score(
     n_matched: Dict[int, int],
     peq: np.ndarray,
@@ -720,50 +934,102 @@ def _ladder_score(
     alpha: float,
     tol_final: float,
     weights: np.ndarray,
-    snr: Optional[np.ndarray] = None,
-    amp_factor: Optional[np.ndarray] = None,
-    detect_prob: float = 0.85,
+    u_rank: np.ndarray,
+    detect_prob: float = 0.80,
     sigma_peq: Optional[np.ndarray] = None,
+    sig_glitch: float = 0.015,
+    gamma: float = 0.5,
     sigma_z: float = 3.0,
-    tol_cap: float = 0.15,
+    tol_cap: float = 0.07,
 ) -> float:
-    """
-    Log-likelihood ratio of "pattern" vs "chance alignment": every matched order
-    contributes ln(q / p), every empty order between the first and last match
-    ln((1 - q) / (1 - p)), where p is the probability that an unrelated peak falls inside
-    the tolerance window of an order (Poisson probability from the local density of peaks in P_eq;
-    it approaches 1 for wide windows in dense regions, which then earn no credit). Peaks with a
-    large P_eq uncertainty (``sigma_peq``) have wider windows, hence larger p and less credit.
-    """
-    n_all = np.array(sorted(n_matched))
-    n_lo, n_hi = n_all.min(), n_all.max()
-    n_real = peq / pi0 - alpha
-    ok = np.isfinite(n_real)
-    in_range = ok & (n_real >= n_lo - 0.5) & (n_real <= n_hi + 0.5)
-    density = max(in_range.sum() / (n_hi - n_lo + 1.0), 1.0)
-    if sigma_peq is None:
-        tol_j = np.full(len(peq), tol_final)
-    else:
-        tol_j = np.clip(sigma_z * np.nan_to_num(sigma_peq) / pi0, tol_final, tol_cap)
-    tol_j = np.maximum(tol_j, tol_final)
-    width_bar = 2.0 * np.median(tol_j[in_range]) if in_range.any() else 0.0
-    p_chance = float(np.clip(1.0 - np.exp(-density * min(width_bar, 1.0)), 1e-3, 0.95))
+    """Total marked Poisson point-process log-likelihood ratio over [n_lo..n_hi]."""
+    if len(n_matched) == 0:
+        return -np.inf
+    _, llrs, _ = _order_llrs(
+        n_matched, peq, pi0, alpha, tol_final, weights, u_rank,
+        sigma_peq=sigma_peq, detect_prob=detect_prob,
+        sig_glitch=sig_glitch, gamma=gamma, sigma_z=sigma_z, tol_cap=tol_cap,
+    )
+    return float(llrs.sum())
 
-    llr = 0.0
-    span = n_hi - n_lo + 1.0
-    for n in range(int(n_lo), int(n_hi) + 1):
-        if n in n_matched:
-            j = n_matched[n]
-            p_j = p_chance
-            if snr is not None:
-                # chance of an unrelated peak at least this strong inside this peak's tolerance window
-                dens_j = max((in_range & (snr >= snr[j])).sum() / span, 0.2)
-                g_j = 1.0 if amp_factor is None else amp_factor[j]
-                p_j = float(np.clip(1.0 - np.exp(-dens_j * min(2.0 * tol_j[j] * g_j, 1.0)), 1e-3, 0.99))
-            llr += weights[j] * np.log(detect_prob / p_j)
-        else:
-            llr += np.log((1.0 - detect_prob) / (1.0 - p_chance))
-    return float(llr)
+
+def _trim_ladder_fast(
+    ladder: Dict[int, int],
+    peq: np.ndarray,
+    pi0: float,
+    alpha: float,
+    tol_final: float,
+    weights: np.ndarray,
+    u_rank: np.ndarray,
+    sigma_peq: Optional[np.ndarray] = None,
+    min_modes: int = 4,
+    drop_bg: bool = True,
+) -> Dict[int, int]:
+    """Drop negative-LLR tails in O(N^2) float ops and optionally remove internal B < 1 peaks."""
+    if len(ladder) < min_modes:
+        return {}
+
+    n_lo, llrs, bayes = _order_llrs(
+        ladder, peq, pi0, alpha, tol_final, weights, u_rank, sigma_peq=sigma_peq,
+    )
+    csum = np.concatenate(([0.0], np.cumsum(llrs)))
+
+    ns = sorted(ladder.keys())
+    valid_ns = [n for n in ns if bayes[int(n) - n_lo] >= 1.0] if drop_bg else ns
+    if len(valid_ns) < min_modes:
+        return {}
+
+    best_score = -np.inf
+    best_span = (valid_ns[0], valid_ns[-1])
+    for i in range(len(valid_ns)):
+        a = int(valid_ns[i])
+        for j in range(i + min_modes - 1, len(valid_ns)):
+            b = int(valid_ns[j])
+            sc = csum[b - n_lo + 1] - csum[a - n_lo]
+            if sc > best_score:
+                best_score = sc
+                best_span = (a, b)
+
+    a, b = best_span
+    return {n: ladder[n] for n in valid_ns if a <= n <= b}
+
+
+
+
+def _trim_noise_tails(
+    ladder: Dict[int, int],
+    peq: np.ndarray,
+    pi0: float,
+    alpha: float,
+    tol_final: float,
+    weights: np.ndarray,
+    peaks: PeakList,
+    amp_f: np.ndarray,
+    sigma_peq: np.ndarray,
+    min_modes: int = 4,
+) -> Dict[int, int]:
+    """Drop low-n or high-n tails that extend into dense noise and reduce the LLR score."""
+    ns = sorted(ladder.keys())
+    if len(ns) <= min_modes:
+        return ladder
+
+    best_sub = ladder
+    best_score = _ladder_score(
+        ladder, peq, pi0, alpha, tol_final, weights,
+        snr=peaks.snr, amp=peaks.amp, amp_factor=amp_f, sigma_peq=sigma_peq,
+    )
+    for i in range(len(ns)):
+        for j in range(i + min_modes, len(ns) + 1):
+            sub_ns = ns[i:j]
+            sub = {n: ladder[n] for n in sub_ns}
+            sc = _ladder_score(
+                sub, peq, pi0, alpha, tol_final, weights,
+                snr=peaks.snr, amp=peaks.amp, amp_factor=amp_f, sigma_peq=sigma_peq,
+            )
+            if sc > best_score:
+                best_score = sc
+                best_sub = sub
+    return best_sub
 
 
 def _predict_ladder(
@@ -815,7 +1081,7 @@ def find_period_spacing_patterns(
     f_rot_step: float = 0.002,
     pi0_step: float = 2.0,
     n_grid_candidates: int = 60,
-    tol_final: float = 0.008,
+    tol_final: float = 0.025,
     min_modes: int = 4,
     freq_match_tol: float = 0.005,
     top_k_results: int = 5,
@@ -872,6 +1138,16 @@ def find_period_spacing_patterns(
     centres = clean_idx[np.argsort(peaks.snr[clean_idx])[::-1][:n_centres]]
     pi0_grid = np.arange(pi0_bounds[0], pi0_bounds[1] + pi0_step, pi0_step)
 
+    # Empirical SNR rank quantile in (0, 1) within the g-mode regime
+    u_rank = np.ones(len(peaks.snr), dtype=float)
+    g_idx = np.where(in_g_regime)[0]
+    if len(g_idx) > 0:
+        order_desc = np.argsort(-peaks.snr[g_idx])
+        ranks = np.empty(len(g_idx), dtype=float)
+        ranks[order_desc] = np.arange(len(g_idx), dtype=float)
+        u_rank[g_idx] = (ranks + 0.5) / (len(g_idx) + 1.0)
+
+
     found: List[PatternCandidate] = []
     for centre in centres:
         window = max(period_window, rel_window * period[centre]) if k >= 0 else period_window
@@ -881,7 +1157,11 @@ def find_period_spacing_patterns(
             continue
 
         if k >= 0:
-            f_lo, f_hi = 0.02, freq[seeds].min() / max(m, 1) * 0.999
+            if m > 0:
+                f_lo, f_hi = 0.02, freq[seeds].min() / m * 0.999
+            else:
+                f_lo, f_hi = 0.02, min(4.0, 0.5 * S_MAX * freq[seeds].min())
+
         else:
             # r modes: m f_rot - 2 f_rot / s_crit < f_in < m f_rot - 2 f_rot / S_MAX_ROSSBY
             s_crit = tar_eval.s_crit(k, m)
@@ -910,13 +1190,23 @@ def find_period_spacing_patterns(
         for _, f_rot, pi0, alpha in proposals:
             cand = _refine_candidate(
                 peaks, tar_eval, k, m, f_rot, pi0, alpha, seeds, weights, sigma_f, tol_final, min_modes,
-                (0.9 * pi0_bounds[0], 1.1 * pi0_bounds[1]), n_max, max_span, min_fill, min_period=min_period,
-            )
+                (pi0_bounds[0], pi0_bounds[1]), n_max, max_span, min_fill, min_period=min_period,
+                u_rank=u_rank, f_rot_bounds=f_rot_bounds,)
             if cand is None:
                 continue
             overlapping = [c for c in found if _jaccard(cand.matched_indices, c.matched_indices) > 0.5]
             if all(cand.score > c.score for c in overlapping):
                 found = [c for c in found if c not in overlapping] + [cand]
+
+    # g_clean = clean_idx[(1.0 / peaks.freq[clean_idx]) > min_period]
+    # if len(g_clean) > 0:
+    #     top4 = set(int(i) for i in g_clean[np.argsort(peaks.amp[g_clean])[::-1][:4]])
+    #     max_g_amp = float(np.max(peaks.amp[g_clean]))
+    #     found = [
+    #         c for c in found
+    #         if top4.intersection(c.matched_indices)
+    #         and float(np.max(peaks.amp[c.matched_indices])) >= 0.25 * max_g_amp
+    #     ]
 
     if not found and use_frot_prior and f_rot_bounds is None and (k, m) == (0, 1):
         return find_period_spacing_patterns(
@@ -928,15 +1218,6 @@ def find_period_spacing_patterns(
             use_frot_prior=False, res_tol=res_tol, rel_window=rel_window,
         )
 
-    g_clean = clean_idx[(1.0 / peaks.freq[clean_idx]) > min_period]
-    if len(g_clean) > 0:
-        top4 = set(int(i) for i in g_clean[np.argsort(peaks.amp[g_clean])[::-1][:4]])
-        max_g_amp = float(np.max(peaks.amp[g_clean]))
-        found = [
-            c for c in found
-            if top4.intersection(c.matched_indices)
-            and float(np.max(peaks.amp[c.matched_indices])) >= 0.25 * max_g_amp
-        ]
 
     found.sort(key=lambda c: c.score, reverse=True)
     return found[:top_k_results]
@@ -960,6 +1241,8 @@ def _refine_candidate(
     max_span: int = 1000,
     min_fill: float = 0.0,
     min_period: float = 0.1,
+    u_rank: Optional[np.ndarray] = None,
+    f_rot_bounds: Optional[Tuple[float, float]] = None
 ) -> Optional[PatternCandidate]:
     """Grow, polish and score one (f_rot, Pi_0, alpha) proposal; None if it does not hold up."""
     freq = peaks.freq
@@ -968,18 +1251,31 @@ def _refine_candidate(
     ladder: Dict[int, int] = {}
     amp_f = _amp_factor(peaks.snr)
 
+    if u_rank is None:
+        order_desc = np.argsort(-peaks.snr)
+        ranks = np.empty(len(peaks.snr), dtype=float)
+        ranks[order_desc] = np.arange(len(peaks.snr), dtype=float)
+        u_rank = (ranks + 0.5) / (len(peaks.snr) + 1.0)
+
+
+    eff_tol_gain = 1.8 if k >= 0 else 0.5
     for _ in range(3):
         peq = _p_eq(freq, f_rot, k, m, tar_eval)
         peq[not_g_mode] = np.nan
         sigma_peq = _sigma_peq(freq, sigma_f, f_rot, k, m, tar_eval)
-        ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f)
+        ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f, tol_gain=eff_tol_gain)
+        # ladder = _trim_noise_tails(ladder, peq, pi0, alpha, tol_final, weights, peaks, amp_f, sigma_peq, min_modes=min_modes,)
         if len(ladder) < min_modes:
             return None
 
         ns = np.array(sorted(ladder))
         idx = np.array([ladder[n] for n in ns])
+        # matched_amps = peaks.amp[idx]
+        # n_core = int(np.sum(matched_amps >= 0.15 * np.max(matched_amps)))
+        # if n_core < min(3, min_modes):
+        #     return None
         w_fit = amp_f[idx] / np.sqrt(sigma_peq[idx] ** 2 + (0.3 * tol_final * pi0) ** 2)
-        f_rot_new, pi0_new, alpha_new, _ = _polish_solution(freq, idx, ns, f_rot, k, m, tar_eval, w=w_fit)
+        f_rot_new, pi0_new, alpha_new, _ = _polish_solution(freq, idx, ns, f_rot, k, m, tar_eval, w=w_fit, f_rot_bounds=f_rot_bounds)
         converged = abs(f_rot_new - f_rot) < 1e-4 and abs(pi0_new - pi0) < 0.5
         f_rot, pi0, alpha = f_rot_new, pi0_new, alpha_new
         init = idx
@@ -989,9 +1285,32 @@ def _refine_candidate(
     peq = _p_eq(freq, f_rot, k, m, tar_eval)
     peq[not_g_mode] = np.nan
     sigma_peq = _sigma_peq(freq, sigma_f, f_rot, k, m, tar_eval)
-    ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f)
+    ladder = _track_ladder(peq, sigma_peq, pi0, alpha, init, tol_final=tol_final, amp_factor=amp_f, tol_gain=eff_tol_gain,)
     if len(ladder) < min_modes:
         return None
+
+    # Trim noise tails and internal B < 1 background matches once, post-polish
+    trimmed = _trim_ladder_fast(
+        ladder, peq, pi0, alpha, tol_final, weights, u_rank,
+        sigma_peq=sigma_peq, min_modes=min_modes, drop_bg=False,
+    )
+    if len(trimmed) < min_modes:
+        return None
+
+    if len(trimmed) < len(ladder):
+        ns_tmp = np.array(sorted(trimmed))
+        idx_tmp = np.array([trimmed[n] for n in ns_tmp])
+        w_fit = amp_f[idx_tmp] / np.sqrt(sigma_peq[idx_tmp] ** 2 + (0.3 * tol_final * pi0) ** 2)
+        f_rot, pi0, alpha, _ = _polish_solution(freq, idx_tmp, ns_tmp, f_rot, k, m, tar_eval, w=w_fit, f_rot_bounds=f_rot_bounds)
+        peq = _p_eq(freq, f_rot, k, m, tar_eval)
+        peq[not_g_mode] = np.nan
+        sigma_peq = _sigma_peq(freq, sigma_f, f_rot, k, m, tar_eval)
+        # Re-anchor integer orders n because _polish_solution wraps alpha mod 1
+        ladder = {int(np.rint(peq[j] / pi0 - alpha)): int(j) for j in idx_tmp if np.isfinite(peq[j])}
+        if len(ladder) < min_modes:
+            return None
+    else:
+        ladder = trimmed
 
     ns = np.array(sorted(ladder))
     idx = np.array([ladder[n] for n in ns])
@@ -1000,14 +1319,93 @@ def _refine_candidate(
         return None
     if len(ns) < min_fill * (ns.max() - ns.min() + 1):
         return None
-    ph_resid = np.abs(resid) / pi0
-    if float(np.median(ph_resid)) > 0.06 or float(np.percentile(ph_resid, 90)) > 0.12:
+
+    ns = np.array(sorted(ladder))
+    if len(ns) < min_modes:
         return None
+
+    # Block non-asymptotic n=0..3 Rossby artifacts while keeping genuine
+    # low-order Rossby ladders and g-modes >= 8.
+    min_allowed_n = 4 if k < 0 else 8
+    if int(ns[0]) < min_allowed_n:
+        return None
+
+    # Reject exact 1/2x or 1/3x over-subdivision aliases
+    # Allows genuine patterns with missing low-amplitude modes in between
+    # (e.g. dn = [2, 2, 3], gcd = 1), while blocking grids where every step is
+    # a multiple of 2 or 3.
+    dn = np.diff(ns)
+    if int(np.gcd.reduce(dn)) > 1:
+        return None
+
+    idx_sorted = np.array([ladder[n] for n in ns])
+    matched_freqs = freq[idx_sorted]
+
+    # Block sub-resolution short-hump fits (N <= 5)
+    if peaks.freq_res is not None:
+        df_per_order = np.abs(np.diff(matched_freqs)) / dn
+        if float(np.median(df_per_order)) < 0.75 * peaks.freq_res:
+            return None
+
+    # Reject 2*dP sub-harmonic aliases
+    # If spacing is suspiciously wide (Pi_0 > 4800 s or median dP > 1600 s),
+    # check whether unmatched strong peaks form a ridge at half-phase (n + 0.5).
+    if k >= 0:
+        dp_per_order_s = np.abs(np.diff(1.0 / matched_freqs)) * 86400.0 / dn
+        med_dp_s = float(np.median(dp_per_order_s))
+        if pi0 > 4800.0 or med_dp_s > 1600.0:
+            matched_mask = np.zeros(len(freq), dtype=bool)
+            matched_mask[idx_sorted] = True
+            med_matched_amp = float(np.median(peaks.amp[idx_sorted]))
+
+            valid_unmatched = (~matched_mask) & np.isfinite(peq) & (peaks.amp >= 0.25 * med_matched_amp)
+            if np.any(valid_unmatched):
+                n_eff = peq[valid_unmatched] / pi0 - alpha
+                in_span = (n_eff >= ns[0] - 0.5) & (n_eff <= ns[-1] + 0.5)
+                near_half = np.abs((n_eff % 1.0) - 0.5) < 0.12
+                half_slots = np.unique(np.floor(n_eff[in_span & near_half]).astype(int))
+                if len(half_slots) >= max(3, int(0.45 * len(ns))):
+                    return None
+
+    ph_resid = np.abs(resid) / pi0
+    if float(np.median(ph_resid)) > 0.06 or float(np.percentile(ph_resid, 90)) > 0.14:
+        return None
+
     score = _ladder_score(
-        ladder, peq, pi0, alpha, tol_final, weights, snr=peaks.snr, amp_factor=amp_f, sigma_peq=sigma_peq
+        ladder, peq, pi0, alpha, tol_final, weights, u_rank, sigma_peq=sigma_peq
     )
     if score <= 0:
         return None
+
+    # Reject narrow prewhitening/grass packets clustered around one dominant peak
+    # when stronger g-mode peaks exist elsewhere in the spectrum.
+    if k >= 0:
+        in_g = np.where(~not_g_mode)[0]
+        ref_idx = in_g if len(in_g) > 0 else np.arange(len(freq))
+        top3_g = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
+        top3_in_ladder = top3_g.issubset(idx_sorted.tolist())
+
+        if not top3_in_ladder:
+            m_amps = np.sort(peaks.amp[idx_sorted])[::-1]
+            ar21 = float(m_amps[1] / m_amps[0]) if len(m_amps) >= 2 and m_amps[0] > 0 else 0.0
+            ar31 = float(m_amps[2] / m_amps[0]) if len(m_amps) >= 3 and m_amps[0] > 0 else 0.0
+
+            # 1. Single big peak surrounded by faint grass/sidelobes
+            if ar21 < 0.20 or (ar31 < 0.12 and len(ns) <= 8):
+                return None
+
+            # 2. Unresolved/compressed packet crammed into a few resolution elements
+            if peaks.freq_res is not None and peaks.freq_res > 0:
+                res_span = float(matched_freqs.max() - matched_freqs.min()) / peaks.freq_res
+                min_res_span = max(5.5, 1.05 * (len(ns) - 1))
+                if pi0 < 3600.0 and int(ns[0]) >= 30:
+                    min_res_span = max(min_res_span, 8.5)
+                if res_span < min_res_span:
+                    return None
+
+    ns = np.array(sorted(ladder))
+    idx = np.array([ladder[n] for n in ns])
+    resid = peq[idx] - pi0 * (ns + alpha)
 
     return PatternCandidate(
         k=k,
@@ -1023,10 +1421,70 @@ def _refine_candidate(
     )
 
 
+def _passes_fallback_gate(
+    cand: PatternCandidate,
+    peaks: PeakList,
+    global_idx: Sequence[int],
+) -> bool:
+    """Strict acceptance rules for unconstrained rank-1 non-(0,1) fallbacks."""
+    # 1. Higher score floor than (0, 1)
+    if cand.score < 12.0:
+        return False
+
+    # 2. Physical Pi_0 interior range (blocks low-Pi_0 micro-clusters and upper-edge noise)
+    if not (3300.0 <= cand.pi_0 <= 5800.0):
+        return False
+
+    # 3. Minimum mode count & consecutive-pair anchoring
+    ns = np.asarray(cand.matched_n, dtype=int)
+    idx = np.asarray(global_idx, dtype=int)
+    order = np.argsort(ns)
+    ns, idx = ns[order], idx[order]
+    freqs = peaks.freq[idx]
+    dn = np.diff(ns)
+    n_consec = int(np.sum(dn == 1))
+
+    top3_idx = set(np.argsort(peaks.amp)[-min(3, len(peaks.amp)):].tolist())
+    top3_all_matched = top3_idx.issubset(set(idx.tolist()))
+
+    min_n = 5 if top3_all_matched else 6
+    if len(ns) < min_n or n_consec < 2:
+        return False
+
+    # 4. Prominence guard: block faint noise-shoulder fits beside a dominant peak
+    amp_ratio = float(np.max(peaks.amp[idx]) / max(float(np.max(peaks.amp)), 1e-12))
+    if amp_ratio < 0.20 and not top3_all_matched:
+        return False
+
+    # 5. Stricter Rayleigh-resolution margin than (0, 1)
+    if peaks.freq_res is not None:
+        df_per_order = np.abs(np.diff(freqs)) / dn
+        min_res_factor = 0.90 if top3_all_matched else 1.00
+        if float(np.median(df_per_order)) < min_res_factor * peaks.freq_res:
+            return False
+
+    # 6. Rossby-specific physics: fast rotator + positive observed dP/dP slope
+    if cand.k < 0:
+        if cand.f_rot < 1.0:
+            return False
+        ps = 1.0 / freqs
+        p_ord = np.argsort(ps)
+        ps_a, ns_a = ps[p_ord], ns[p_ord]
+        dn_a = np.abs(np.diff(ns_a))
+        dp_a = np.diff(ps_a) * 86400.0 / dn_a
+        p_mid = 0.5 * (ps_a[:-1] + ps_a[1:])
+        if len(dp_a) < 2 or float(np.polyfit(p_mid, dp_a, 1)[0]) <= 0.0:
+            return False
+
+    return True
+
+
+
 def find_star_patterns(
     peaks: PeakList,
     tar_eval: GyreTarEvaluator,
-    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2), (-2, 1)),
+    modes: Sequence[Tuple[int, int]] = PRIMARY_FALLBACK_MODES,
+    secondary_modes: Sequence[Tuple[int, int]] = SECONDARY_LOCKED_MODES,
     freq_match_tol: float = 0.005,
     max_patterns_per_star: int = 3,
     **finder_kwargs,
@@ -1039,8 +1497,88 @@ def find_star_patterns(
     accepted: List[PatternCandidate] = []
     claimed_indices: set = set()
 
+
+    if len(peaks.freq) < 3:
+        return []
+
+    # ------------------------------------------------------------------
+    # Stage 1: Rank-1 search — (0, 1) first, then strictly gated fallbacks
+    # ------------------------------------------------------------------
     for k, m in modes:
-        unclaimed = np.array([i for i in range(len(peaks.freq)) if i not in claimed_indices], dtype=int)
+        cands = find_period_spacing_patterns(
+            peaks,
+            tar_eval,
+            k=k,
+            m=m,
+            freq_match_tol=freq_match_tol,
+            top_k_results=1,
+            **finder_kwargs,
+        )
+        if not cands:
+            continue
+
+        best = cands[0]
+        global_idx = [int(i) for i in best.matched_indices]
+
+        if (k, m) == (0, 1):
+            in_g = np.where((1.0 / peaks.freq) > finder_kwargs.get("min_period", 0.1))[0]
+            ref_idx = in_g if len(in_g) > 0 else np.arange(len(peaks.freq))
+            top3_idx = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
+            top3_all_matched = top3_idx.issubset(global_idx)
+            max_g_amp = float(np.max(peaks.amp[ref_idx]))
+            amp_ratio = float(np.max(peaks.amp[global_idx])) / max(max_g_amp, 1e-12)
+            if not top3_idx.intersection(global_idx) and amp_ratio < 0.25:
+                continue
+            min_rank1_score = 6.0 if top3_all_matched else 8.0
+            if best.score < min_rank1_score:
+                continue
+
+            best.matched_indices = global_idx
+            accepted.append(best)
+            if top3_all_matched or best.score >= 14.0:
+                claimed_indices.update(best.matched_indices)
+                break  # unambiguous (0, 1) anchor; move to locked secondary pass
+        else:
+            if not _passes_fallback_gate(best, peaks, global_idx):
+                continue
+            if accepted:
+                # Only override a provisional marginal (0, 1) fit with a much stronger fallback
+                if best.score < max(15.0, accepted[0].score + 4.0):
+                    continue
+                accepted.clear()
+            best.matched_indices = global_idx
+            claimed_indices.update(best.matched_indices)
+            accepted.append(best)
+            break  # rank-1 fallback found; move to locked secondary pass
+
+    if not accepted:
+        return []
+    if not claimed_indices:
+        claimed_indices.update(accepted[0].matched_indices)
+
+
+    # ------------------------------------------------------------------
+    # Stage 2: Locked secondary (rank >= 2) search over expanded (k, m)
+    # ------------------------------------------------------------------
+    ref = accepted[0]
+    tried_modes = {(ref.k, ref.m)}
+    sec_kwargs = {
+        **finder_kwargs,
+        "f_rot_bounds": (max(0.05, ref.f_rot - 0.05), ref.f_rot + 0.05),
+        "pi0_bounds": (0.94 * ref.pi_0, 1.06 * ref.pi_0),
+    }
+
+    for k, m in secondary_modes:
+        if len(accepted) >= max_patterns_per_star:
+            break
+        if (k, m) in tried_modes:
+            continue
+        tried_modes.add((k, m))
+
+        unclaimed = np.array(
+            [i for i in range(len(peaks.freq)) if i not in claimed_indices],
+            dtype=int,
+        )
         if len(unclaimed) < 3:
             break
 
@@ -1059,26 +1597,31 @@ def find_star_patterns(
             freq_res=peaks.freq_res,
         )
 
-        kwargs = {}
-        if accepted:
-            ref = accepted[0]
-            kwargs = dict(
-                f_rot_bounds=(ref.f_rot - 0.03, ref.f_rot + 0.03),
-                pi0_bounds=(0.95 * ref.pi_0, 1.05 * ref.pi_0),
-            )
-
         cands = find_period_spacing_patterns(
-            sub_peaks, tar_eval, k=k, m=m, freq_match_tol=freq_match_tol, top_k_results=1,
-            **finder_kwargs, **kwargs
+            sub_peaks,
+            tar_eval,
+            k=k,
+            m=m,
+            freq_match_tol=freq_match_tol,
+            top_k_results=1,
+            **sec_kwargs,
         )
-        if cands:
-            best = cands[0]
-            best.matched_indices = [int(unclaimed[i]) for i in best.matched_indices]
-            claimed_indices.update(best.matched_indices)
-            accepted.append(best)
+        if not cands:
+            continue
 
-        if len(accepted) >= max_patterns_per_star:
-            break
+        best = cands[0]
+        global_idx = [int(unclaimed[i]) for i in best.matched_indices]
+
+        if (k, m) in {(0, 1), (-2, 1), (0, 2)}:
+            if best.score < 8.0:
+                continue
+        else:
+            if len(global_idx) < 5 or best.score < 9.0:
+                continue
+
+        best.matched_indices = global_idx
+        claimed_indices.update(best.matched_indices)
+        accepted.append(best)
 
     accepted.sort(key=lambda c: c.score, reverse=True)
     return accepted
@@ -1375,7 +1918,7 @@ def plot_pattern_diagnostics(
     if unmatched_clean:
         ax_spec.vlines(
             p_all[unmatched_clean], 0, peaks.amp[unmatched_clean],
-            color="0.72", lw=1.1, label="Other peaks"
+            color="#222222", lw=1.1, label="Other peaks"
         )
     if comb_idx:
         ax_spec.vlines(
@@ -1413,7 +1956,7 @@ def plot_pattern_diagnostics(
 
     # Frame period window around the pattern (+ P_rot if within 2.5x of pattern max)
     interest_p = list(p_all[m_idx]) + missing_periods
-    if p_rot <= 2.5 * max(interest_p):
+    if p_rot <= 1.5 * max(interest_p):
         interest_p.append(p_rot)
     p_lo, p_hi = min(interest_p), max(interest_p)
     p_span = max(p_hi - p_lo, 0.05)
@@ -1482,7 +2025,7 @@ def plot_pattern_diagnostics(
     gapped_x, gapped_y, gapped_err, gapped_dn = [], [], [], []
 
     for j in range(len(p_obs_d) - 1):
-        dn = int(n_obs[j + 1] - n_obs[j])
+        dn = abs(int(n_obs[j + 1] - n_obs[j]))
         if dn <= 0:
             continue
         dp_norm = (p_obs_d[j + 1] - p_obs_d[j]) * 86400.0 / dn
@@ -1553,7 +2096,7 @@ def plot_pattern_diagnostics(
     if np.any(bg_mask):
         ax_ech.scatter(
             phase_centered[bg_mask], order_y[bg_mask],
-            s=22, color="0.65", alpha=0.75, label="Unmatched peaks"
+            s = 15 + 140 * (peaks.amp[bg_mask] / peaks.amp.max()), color="0.65", alpha=0.75, label="Unmatched peaks"
         )
 
     m_mask = np.zeros(len(peaks.freq), dtype=bool)
@@ -1616,10 +2159,11 @@ def plot_pattern_diagnostics(
 
 def run_pattern_finder(
     TIC: TicInput,
-    red_name: str,
+    red_name: str = '',
     base_dir: Union[str, Path] = ".",
     amigo_root_prefix: str = "amigo_good",
-    modes: Sequence[Tuple[int, int]] = ((0, 1), (0, 2), (-2, 1)),
+    modes: Sequence[Tuple[int, int]] = PRIMARY_FALLBACK_MODES,
+    secondary_modes: Sequence[Tuple[int, int]] = SECONDARY_LOCKED_MODES,
     min_snr: float = 3.0,
     freq_match_tol: float = 0.005,
     make_plots: bool = True,
@@ -1727,5 +2271,136 @@ def run_pattern_finder(
             f"Best: (k={best.k}, m={best.m:+d}), f_rot={best.f_rot:.4f} d^-1, "
             f"Pi_0={best.pi_0:.1f} s, alpha={best.alpha_g:.3f} ({len(best.matched_indices)} modes)"
         )
+
+    return results_by_tic
+
+
+def _process_single_star(
+    tic: int,
+    red_name: str,
+    base_dir: str,
+    amigo_root_prefix: str,
+    min_snr: float,
+    freq_match_tol: float,
+    make_plots: bool,
+    gyre_path: Optional[str],
+    lc_dir: Optional[str],
+    res_tol: float,
+    merge_res: float,
+    modes: Sequence[Tuple[int, int]] = PRIMARY_FALLBACK_MODES,
+    secondary_modes: Sequence[Tuple[int, int]] = SECONDARY_LOCKED_MODES,
+) -> Tuple[int, List[PatternCandidate], Optional[PeakList], Optional[str]]:
+    """Worker function executed in a separate process for one TIC."""
+    plt.switch_backend("Agg")
+
+    base_path = Path(base_dir)
+    amigo_root = base_path / f"{amigo_root_prefix}{red_name}"
+    tar_eval = GyreTarEvaluator(gyre_path=gyre_path)
+
+    try:
+        sts_file = resolve_star_shadow_file(tic=tic, red_name=red_name, base_dir=base_path)
+        peaks = load_star_shadow(sts_file, tic=tic, min_snr=min_snr)
+    except Exception as exc:
+        return tic, [], None, f"Input error: {exc}"
+
+    lc = load_light_curve(tic, red_name, base_path, lc_dir)
+    spectrum = None
+    if lc is not None:
+        peaks.freq_res = 1.0 / coherent_baseline(lc[0])
+        peaks = merge_unresolved_peaks(peaks, merge_res)
+        if make_plots:
+            spectrum = amplitude_spectrum(*lc)
+
+    patterns = find_star_patterns(
+        peaks=peaks,
+        tar_eval=tar_eval,
+        modes=modes,
+        freq_match_tol=freq_match_tol,
+        res_tol=res_tol,
+    )
+    if not patterns:
+        return tic, [], peaks, None
+
+    star_out_dir = amigo_root / f"TIC{tic}"
+    amigo_file = star_out_dir / f"TIC{tic}_spacings.amigo"
+    export_amigo_file(patterns, peaks, amigo_file)
+    export_modelling_summary(patterns, tic, star_out_dir, gyre_dir=str(gyre_path or ""))
+
+    if make_plots:
+        for rank, cand in enumerate(patterns, start=1):
+            suffix = "_pattern_diag.png" if rank == 1 else f"_pattern_diag_rank{rank}.png"
+            plot_pattern_diagnostics(
+                cand, peaks, tar_eval,
+                save_path=star_out_dir / f"TIC{tic}{suffix}",
+                show=False,
+                spectrum=spectrum,
+            )
+
+    return tic, patterns, peaks, None
+
+
+def run_pattern_finder_parallel(
+    TIC: TicInput,
+    red_name: str = '',
+    base_dir: Union[str, Path] = ".",
+    amigo_root_prefix: str = "amigo_good",
+    modes: Sequence[Tuple[int, int]] = PRIMARY_FALLBACK_MODES,
+    secondary_modes: Sequence[Tuple[int, int]] = SECONDARY_LOCKED_MODES,
+    min_snr: float = 3.0,
+    freq_match_tol: float = 0.005,
+    make_plots: bool = True,
+    gyre_path: Optional[str] = None,
+    lc_dir: Optional[Union[str, Path]] = None,
+    res_tol: float = 0.1,
+    merge_res: float = 0.5,
+    n_workers: Optional[int] = None,
+) -> Dict[int, List[PatternCandidate]]:
+    """Multi-core version of :func:`run_pattern_finder` with safe main-process CSV aggregation."""
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(var, "1")
+
+    base_path = Path(base_dir)
+    amigo_root = base_path / f"{amigo_root_prefix}{red_name}"
+    summary_csv = amigo_root / "all_stars_pattern_metadata.csv"
+    tar_eval = GyreTarEvaluator(gyre_path=gyre_path)
+
+    tic_list = _normalize_tics(TIC)
+    n_workers = n_workers or max(1, (os.cpu_count() or 2) - 1)
+    results_by_tic: Dict[int, List[PatternCandidate]] = {}
+
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        futures = {
+            pool.submit(
+                _process_single_star,
+                tic, red_name, str(base_path), amigo_root_prefix,
+                min_snr, freq_match_tol, make_plots,
+                gyre_path, str(lc_dir) if lc_dir is not None else None,
+                res_tol, merge_res, modes, secondary_modes,
+            ): tic
+            for tic in tic_list
+        }
+
+        for done_count, fut in enumerate(as_completed(futures), start=1):
+            tic = futures[fut]
+            try:
+                tic, patterns, peaks, err = fut.result()
+            except Exception as exc:
+                print(f"[{done_count}/{len(tic_list)}] [TIC {tic}] Worker crash: {exc}")
+                results_by_tic[tic] = []
+                continue
+
+            results_by_tic[tic] = patterns
+            if err:
+                print(f"[{done_count}/{len(tic_list)}] [TIC {tic}] {err}")
+            elif not patterns:
+                print(f"[{done_count}/{len(tic_list)}] [TIC {tic}] No pattern found.")
+            else:
+                amigo_file = amigo_root / f"TIC{tic}" / f"TIC{tic}_spacings.amigo"
+                save_metadata_summary(patterns, peaks, red_name, amigo_file, summary_csv, tar_eval)
+                best = patterns[0]
+                print(
+                    f"[{done_count}/{len(tic_list)}] [TIC {tic}] {len(patterns)} pattern(s) | "
+                    f"(k={best.k}, m={best.m:+d}), f_rot={best.f_rot:.4f}, Pi_0={best.pi_0:.1f} s"
+                )
 
     return results_by_tic

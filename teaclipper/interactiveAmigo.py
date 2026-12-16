@@ -134,6 +134,9 @@ class AMiGO_data:
         self.gyre_dir = self.amigo_res_df.gyre_dir.values[0]
         self.amigo_kwarg = self.amigo_res_df.amigo_command.values[0]
 
+        if not self.gyre_dir or not os.path.isdir(self.gyre_dir):
+            self.gyre_dir = os.environ.get("GYRE_DIR") or os.environ.get("GYRE_PATH") or ""
+
         try:
             amigo_kwarg = ast.literal_eval(self.amigo_kwarg)
             self.modes = [gravity_modes(self.gyre_dir, kval=amigo_kwarg['kval'],
