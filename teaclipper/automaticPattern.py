@@ -124,15 +124,23 @@ class PeakList:
     is_comb_or_harm: np.ndarray = field(init=False)
 
     def __post_init__(self):
-        order = np.argsort(self.freq)
-        self.freq = np.asarray(self.freq, dtype=float)[order]
-        self.amp = np.asarray(self.amp, dtype=float)[order]
-        self.snr = np.asarray(self.snr, dtype=float)[order]
-        self.freq_err = np.asarray(self.freq_err, dtype=float)[order]
-        self.amp_err = np.asarray(self.amp_err, dtype=float)[order]
-        self.phase = np.asarray(self.phase, dtype=float)[order]
-        self.phase_err = np.asarray(self.phase_err, dtype=float)[order]
-        self.stopcrit = np.asarray(self.stopcrit, dtype=float)[order]
+        arrays = {
+            "freq": np.atleast_1d(np.asarray(self.freq, dtype=float)).ravel(),
+            "amp": np.atleast_1d(np.asarray(self.amp, dtype=float)).ravel(),
+            "snr": np.atleast_1d(np.asarray(self.snr, dtype=float)).ravel(),
+            "freq_err": np.atleast_1d(np.asarray(self.freq_err, dtype=float)).ravel(),
+            "amp_err": np.atleast_1d(np.asarray(self.amp_err, dtype=float)).ravel(),
+            "phase": np.atleast_1d(np.asarray(self.phase, dtype=float)).ravel(),
+            "phase_err": np.atleast_1d(np.asarray(self.phase_err, dtype=float)).ravel(),
+            "stopcrit": np.atleast_1d(np.asarray(self.stopcrit, dtype=float)).ravel(),
+        }
+        lengths = {name: len(arr) for name, arr in arrays.items()}
+        if len(set(lengths.values())) != 1:
+            raise ValueError(f"PeakList fields must have equal length, got {lengths}")
+
+        order = np.argsort(arrays["freq"])
+        for name, arr in arrays.items():
+            setattr(self, name, arr[order])
         self.is_comb_or_harm = np.zeros(len(self.freq), dtype=bool)
 
 
@@ -174,7 +182,9 @@ def load_star_shadow(
                 f_orb = float(orb_arr[0])
 
     else:
-        data = np.genfromtxt(path, delimiter=None, names=True, comments="#")
+        data = np.genfromtxt(path, delimiter=None, names=True, comments="#", ndmin=1)
+        if data.size == 0:
+            raise ValueError(f"Empty peak table in {path}")
         names = set(data.dtype.names or [])
         freq = data["f_n"] if "f_n" in names else (data["freq"] if "freq" in names else 1.0 / data["per"])
         amp = data["a_n"] if "a_n" in names else (data["ampl"] if "ampl" in names else data["amp"])
@@ -197,7 +207,7 @@ def load_star_shadow(
         elif stopcrit is not None and np.all(stopcrit > 0):
             snr = stopcrit.copy()
         else:
-            noise_floor = np.percentile(amp, 25) / 3.0
+            noise_floor = np.percentile(amp[np.isfinite(amp)], 25) / 3.0 if np.any(np.isfinite(amp)) else 1e-12
             snr = amp / max(noise_floor, 1e-12)
 
     if amp_err is None:
@@ -209,21 +219,27 @@ def load_star_shadow(
     if stopcrit is None:
         stopcrit = snr.copy()
 
-    mask = np.isfinite(freq) & (freq > 0) & (snr >= min_snr)
+    mask = (
+        np.isfinite(freq) & (freq > 0)
+        & np.isfinite(amp) & (amp > 0)
+        & np.isfinite(snr) & (snr >= min_snr)
+        & np.isfinite(phase)
+    )
     star_label = f"TIC{tic}" if tic else path.stem
     return PeakList(
         freq=freq[mask],
         amp=amp[mask],
         snr=snr[mask],
-        freq_err=np.maximum(freq_err[mask], 1e-7),
-        amp_err=np.maximum(amp_err[mask], 1e-7),
+        freq_err=np.fmax(np.nan_to_num(freq_err[mask], nan=1e-4, posinf=1e-4, neginf=1e-4), 1e-7),
+        amp_err=np.fmax(np.nan_to_num(amp_err[mask], nan=1e-7, posinf=1e-7, neginf=1e-7), 1e-7),
         phase=phase[mask],
-        phase_err=np.maximum(phase_err[mask], 1e-5),
-        stopcrit=stopcrit[mask],
+        phase_err=np.fmax(np.nan_to_num(phase_err[mask], nan=0.05, posinf=0.05, neginf=0.05), 1e-5),
+        stopcrit=np.nan_to_num(stopcrit[mask], nan=0.0, posinf=0.0, neginf=0.0),
         f_orb=f_orb,
         tic=tic,
         star_id=star_label,
     )
+
 
 
 def load_light_curve(
@@ -377,7 +393,7 @@ class GyreTarEvaluator:
                 out = np.full(s_arr.shape, np.nan)
                 ok = np.isfinite(s_arr) & (s_arr > s_crit)
                 x = -np.arctan(s_arr[ok] - s_crit) / (0.5 * np.pi)
-                u = (2.0 * x - (x_a + x_b)) / (x_a - x_b)
+                u = np.clip((2.0 * x - (x_a + x_b)) / (x_a - x_b), -1.0, 1.0)
                 norm = s_arr[ok] ** 2 if k == -1 else m**2 / (2.0 * abs(k) - 1.0) ** 2
                 out[ok] = chebval(u, coeffs) * norm
                 return out
@@ -391,9 +407,10 @@ class GyreTarEvaluator:
             out = np.full(q_arr.shape, np.nan)
             ok = np.isfinite(q_arr)
             x = np.arctan(q_arr[ok]) / (0.5 * np.pi)
-            u = (2.0 * x - (x_a + x_b)) / (x_a - x_b)
+            u = np.clip((2.0 * x - (x_a + x_b)) / (x_a - x_b), -1.0, 1.0)
             out[ok] = chebval(u, coeffs) * (q_arr[ok] ** 2 + l * (l + 1.0))
             return out
+
 
         return eval_fn
 
@@ -437,6 +454,24 @@ class GyreTarEvaluator:
                 fn = lambda x, _k=k, _m=m: np.atleast_1d(self._asymptotic_lambda(_k, _m, x))
             self._cache[(k, m)] = fn
         return self._cache[(k, m)](s)
+
+
+_TAR_EVALUATOR_CACHE: Dict[Tuple[Optional[str], bool], GyreTarEvaluator] = {}
+
+
+def get_tar_evaluator(
+    gyre_path: Optional[str] = None,
+    allow_fallback: bool = True,
+) -> GyreTarEvaluator:
+    """Return a process-cached GyreTarEvaluator so HDF5 TAR tables are read once."""
+    env_path = gyre_path or os.environ.get("GYRE_DIR") or os.environ.get("GYRE_PATH")
+    key = (str(Path(env_path).resolve()) if env_path else None, bool(allow_fallback))
+    ev = _TAR_EVALUATOR_CACHE.get(key)
+    if ev is None:
+        ev = GyreTarEvaluator(gyre_path=env_path, allow_fallback=allow_fallback)
+        _TAR_EVALUATOR_CACHE[key] = ev
+    return ev
+
 
 
 # =============================================================================
@@ -519,74 +554,165 @@ def _effective_freq_sigma(peaks: "PeakList", res_tol: float) -> np.ndarray:
     """
     if peaks.freq_res is None or res_tol <= 0 or len(peaks.freq) < 2:
         return peaks.freq_err
-    f, a, res = peaks.freq, peaks.amp, peaks.freq_res
-    blend = np.zeros(len(f))
-    lo = np.searchsorted(f, f - 3.0 * res, side="left")
-    hi = np.searchsorted(f, f + 3.0 * res, side="right")
-    for i in range(len(f)):
-        j = np.arange(lo[i], hi[i])
-        j = j[j != i]
-        if len(j):
-            blend[i] = np.max(np.minimum(1.0, a[j] / a[i]) * np.exp(-(((f[j] - f[i]) / res) ** 2)))
-    return np.hypot(peaks.freq_err, res_tol * res * blend)
+    df = np.abs(peaks.freq[None, :] - peaks.freq[:, None])
+    near = df <= 3.0 * peaks.freq_res
+    np.fill_diagonal(near, False)
+    if not np.any(near):
+        return peaks.freq_err
+    amp_ratio = np.minimum(1.0, peaks.amp[None, :] / np.maximum(peaks.amp[:, None], 1e-30))
+    contrib = np.where(near, amp_ratio * np.exp(-((df / peaks.freq_res) ** 2)), 0.0)
+    blend = np.max(contrib, axis=1)
+    return np.hypot(peaks.freq_err, res_tol * peaks.freq_res * blend)
+
 
 
 def _sigma_peq(freq, sigma_f, f_rot, k, m, tar_eval, peq=None) -> np.ndarray:
-    """Propagate the frequency uncertainty to P_eq [s] through the full TAR relation
-    (so that it grows with the position on the ladder: P_eq scales as P_co, hence as 1/f)."""
+    """Propagate the frequency uncertainty to P_eq [s] through the full TAR relation,
+    falling back to one-sided / derivative estimates near domain boundaries."""
+    freq = np.asarray(freq, dtype=float)
+    sigma_f = np.asarray(sigma_f, dtype=float)
+    p0 = _p_eq(freq, f_rot, k, m, tar_eval) if peq is None else np.asarray(peq, dtype=float)
     hi = _p_eq(freq + sigma_f, f_rot, k, m, tar_eval)
     lo = _p_eq(np.maximum(freq - sigma_f, 1e-6), f_rot, k, m, tar_eval)
-    return 0.5 * np.abs(hi - lo)
+
+    both = np.isfinite(hi) & np.isfinite(lo)
+    only_hi = np.isfinite(hi) & (~np.isfinite(lo)) & np.isfinite(p0)
+    only_lo = (~np.isfinite(hi)) & np.isfinite(lo) & np.isfinite(p0)
+    neither = (~np.isfinite(hi)) & (~np.isfinite(lo)) & np.isfinite(p0)
+
+    out = np.zeros_like(p0, dtype=float)
+    out[both] = 0.5 * np.abs(hi[both] - lo[both])
+    out[only_hi] = np.abs(hi[only_hi] - p0[only_hi])
+    out[only_lo] = np.abs(p0[only_lo] - lo[only_lo])
+
+    if np.any(neither):
+        eps = np.minimum(1e-6, 0.05 * np.maximum(sigma_f[neither], 1e-7))
+        sign = 1.0 if k >= 0 else -1.0
+        p_in = _p_eq(np.maximum(freq[neither] + sign * eps, 1e-6), f_rot, k, m, tar_eval)
+        ok_in = np.isfinite(p_in)
+        f_co_n = np.maximum(np.abs(freq[neither] - m * f_rot), 1e-5)
+        est = p0[neither] * (sigma_f[neither] / f_co_n)
+        est[ok_in] = np.abs(p_in[ok_in] - p0[neither][ok_in]) * (sigma_f[neither][ok_in] / eps[ok_in])
+        out[neither] = est
+
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
 
 
 def _rayleigh_candidates(
     seed_freq: np.ndarray,
     seed_weight: np.ndarray,
-    tar_eval,
     k: int,
     m: int,
     f_rot_grid: np.ndarray,
-    pi0_grid: np.ndarray,
+    pi0_bounds: Tuple[float, float],
+    pi0_step: float,
     n_candidates: int,
+    tar_eval: GyreTarEvaluator,
     min_f_rot_sep: float = 0.02,
     min_pi0_sep: float = 60.0,
+    include_core6: bool = True,
 ) -> List[Tuple[float, float, float, float]]:
     """
-    Alpha-free period-spacing search: for equally spaced P_eq = Pi_0 (n + alpha) the
-    phases exp(2 pi i P_eq / Pi_0) of the seed modes cluster (mean resultant length
-    R -> 1). Returns the best separated (R, f_rot, Pi_0, alpha) grid maxima.
+    2-D weighted Rayleigh coherent-phase scan on a uniform 1/Pi_0 grid using
+    complex phasor recurrence. Simultaneously evaluates the full seed set and
+    (optionally) the top-6 core subset in one pass.
     """
-    n_f, n_p = len(f_rot_grid), len(pi0_grid)
-    resultant = np.zeros((n_f, n_p))
-    alpha_map = np.zeros((n_f, n_p))
+    n_f = len(f_rot_grid)
+    pi0_lo, pi0_hi = float(pi0_bounds[0]), float(pi0_bounds[1])
+    n_p = max(1, int(round((pi0_hi - pi0_lo) / pi0_step)) + 1)
+    if n_p == 1 or pi0_hi <= pi0_lo:
+        nu0_grid = np.array([1.0 / max(pi0_lo, 1.0)], dtype=float)
+        d_nu0 = 0.0
+    else:
+        nu0_grid = np.linspace(1.0 / pi0_hi, 1.0 / pi0_lo, n_p)
+        d_nu0 = float(nu0_grid[1] - nu0_grid[0])
+    pi0_grid = 1.0 / nu0_grid
+    nu0_start = float(nu0_grid[0])
 
-    chunk = max(1, int(2.0e6 // (len(seed_freq) * n_p)))
+    n_seeds = len(seed_freq)
+    do_core = include_core6 and (n_seeds > 6)
+
+    resultant = np.zeros((n_f, n_p), dtype=np.float32)
+    alpha_map = np.zeros((n_f, n_p), dtype=np.float32)
+    if do_core:
+        res_core = np.zeros((n_f, n_p), dtype=np.float32)
+        alp_core = np.zeros((n_f, n_p), dtype=np.float32)
+
+    chunk = max(1, int(2.0e6 // max(n_seeds * n_p, 1)))
+    w_tot = float(seed_weight.sum())
+    w_core_tot = float(seed_weight[:6].sum()) if do_core else 0.0
+
     for lo in range(0, n_f, chunk):
         fr = f_rot_grid[lo:lo + chunk]
         peq = _p_eq(seed_freq[None, :], fr[:, None], k, m, tar_eval)
-        w = seed_weight[None, :] * np.isfinite(peq)
-        peq = np.nan_to_num(peq)
-        z = np.sum(w[:, :, None] * np.exp(2j * np.pi * peq[:, :, None] / pi0_grid[None, None, :]), axis=1)
+        valid = np.isfinite(peq)
+        w = seed_weight[None, :] * valid
+        peq_clean = np.where(valid, peq, 0.0)
+
+        z_cur = w * np.exp(2j * np.pi * peq_clean * nu0_start)
+        step = np.exp(2j * np.pi * peq_clean * d_nu0) if d_nu0 != 0.0 else None
+
+        z_acc = np.empty((len(fr), n_p), dtype=np.complex128)
+        if do_core:
+            z_acc_c = np.empty((len(fr), n_p), dtype=np.complex128)
+
+        for j in range(n_p):
+            z_acc[:, j] = np.sum(z_cur, axis=1)
+            if do_core:
+                z_acc_c[:, j] = np.sum(z_cur[:, :6], axis=1)
+            if step is not None and j + 1 < n_p:
+                z_cur *= step
+
         w_sum = w.sum(axis=1)
-        enough = w_sum >= 0.8 * seed_weight.sum()
-        r = np.abs(z) / np.maximum(w_sum, 1e-12)[:, None]
+        enough = w_sum >= 0.8 * w_tot
+        r = np.abs(z_acc) / np.maximum(w_sum, 1e-12)[:, None]
         r[~enough] = 0.0
         resultant[lo:lo + chunk] = r
-        alpha_map[lo:lo + chunk] = (np.angle(z) / (2 * np.pi)) % 1.0
+        alpha_map[lo:lo + chunk] = (np.angle(z_acc) / (2.0 * np.pi)) % 1.0
 
-    order = np.argsort(resultant, axis=None)[::-1]
-    picked: List[Tuple[float, float, float, float]] = []
-    for flat in order[: 20000]:
-        i, j = np.unravel_index(flat, resultant.shape)
-        if resultant[i, j] <= 0:
-            break
-        fr, p0 = f_rot_grid[i], pi0_grid[j]
-        if any(abs(fr - c[1]) < min_f_rot_sep and abs(p0 - c[2]) < min_pi0_sep for c in picked):
-            continue
-        picked.append((float(resultant[i, j]), float(fr), float(p0), float(alpha_map[i, j])))
-        if len(picked) >= n_candidates:
-            break
-    return picked
+        if do_core:
+            w_sum_c = w[:, :6].sum(axis=1)
+            enough_c = w_sum_c >= 0.8 * w_core_tot
+            rc = np.abs(z_acc_c) / np.maximum(w_sum_c, 1e-12)[:, None]
+            rc[~enough_c] = 0.0
+            res_core[lo:lo + chunk] = rc
+            alp_core[lo:lo + chunk] = (np.angle(z_acc_c) / (2.0 * np.pi)) % 1.0
+
+    def _extract_peaks(
+        r_mat: np.ndarray, a_mat: np.ndarray, n_keep: int, w_sub: np.ndarray
+    ) -> List[Tuple[float, float, float, float]]:
+        n_eff = (float(w_sub.sum()) ** 2) / max(float(np.sum(w_sub ** 2)), 1e-12)
+        r_min = min(0.42, 1.30 / np.sqrt(max(n_eff, 1.0)))
+        flat_r = r_mat.ravel()
+        k_top = min(20000, flat_r.size)
+        if k_top <= 0:
+            return []
+        if flat_r.size > k_top:
+            part = np.argpartition(flat_r, -k_top)[-k_top:]
+            order = part[np.argsort(flat_r[part])[::-1]]
+        else:
+            order = np.argsort(flat_r)[::-1]
+
+        picked: List[Tuple[float, float, float, float]] = []
+        for flat in order:
+            rv = float(flat_r[flat])
+            if rv <= r_min:
+                break
+            i, j = divmod(int(flat), n_p)
+            fr_v, p0_v = float(f_rot_grid[i]), float(pi0_grid[j])
+            if any(abs(fr_v - c[1]) < min_f_rot_sep and abs(p0_v - c[2]) < min_pi0_sep for c in picked):
+                continue
+            picked.append((rv, fr_v, p0_v, float(a_mat[i, j])))
+            if len(picked) >= n_keep:
+                break
+        return picked
+
+    out = _extract_peaks(resultant, alpha_map, n_candidates, seed_weight)
+    if do_core:
+        out.extend(_extract_peaks(res_core, alp_core, max(1, n_candidates // 2), seed_weight[:6]))
+    return out
+
 
 
 def _amp_factor(snr: np.ndarray, strength: float = 0.4, max_factor: float = 2.5) -> np.ndarray:
@@ -652,58 +778,72 @@ def _track_ladder(
     g_tol = 1.0 + tol_gain * (g - 1.0)
 
     def best_per_order(mask: np.ndarray, dev: np.ndarray) -> Dict[int, int]:
-        chosen: Dict[int, Tuple[float, int]] = {}
-        for j in np.where(mask)[0]:
-            n = int(n_near[j])
-            score = dev[j] / g[j]
-            if n not in chosen or score < chosen[n][0]:
-                chosen[n] = (score, j)
-        return {n: j for n, (_, j) in chosen.items()}
+        cand_j = np.where(mask)[0]
+        if len(cand_j) == 0:
+            return {}
+        cand_n = n_near[cand_j]
+        cand_sc = dev[cand_j] / g[cand_j]
+        order = np.lexsort((cand_sc, cand_n))
+        cand_n_s = cand_n[order]
+        cand_j_s = cand_j[order]
+        first = np.empty(len(cand_n_s), dtype=bool)
+        first[0] = True
+        first[1:] = cand_n_s[1:] != cand_n_s[:-1]
+        return dict(zip(cand_n_s[first].tolist(), cand_j_s[first].tolist()))
 
-    init_set = set(int(i) for i in init_idx)
-    is_init = np.array([int(i) in init_set for i in valid])
+    is_init = np.isin(valid, init_idx)
     tol0 = np.minimum(np.maximum(tol_init * pi0 * g_tol, sigma_z * sigma), tol_cap * pi0)
     on_ridge = np.abs(delta) <= max_phase_dev * pi0
     sel = best_per_order(is_init & on_ridge & (np.abs(delta) <= tol0), np.abs(delta))
     if len(sel) < 3:
         return {}
 
+    strong = g >= 1.5
+    has_strong = bool(np.any(strong))
+    n_min_all = int(n_near.min()) - 1
+    n_span_all = int(n_near.max()) - n_min_all + 2
+
     for it in range(n_iter):
         tol = tol_init * (tol_final / tol_init) ** (it / max(n_iter - 1, 1))
-        ns = np.array(sorted(sel))
-        ds = delta[[sel[n] for n in ns]]
+        ns = np.array(sorted(sel), dtype=int)
+        sel_j = np.array([sel[int(n)] for n in ns], dtype=int)
+        ds = delta[sel_j]
         deg = int(np.clip(2 if len(ns) >= 6 else 1, 1, max_deg)) if len(ns) < 10 else int(np.clip(len(ns) // 5, 1, max_deg))
         n_c = ns.mean()
-        coef = np.polyfit(ns - n_c, ds, min(deg, len(ns) - 2), w=g[[sel[n] for n in ns]])
-        n_lo, n_hi = ns.min(), ns.max()
+        coef = np.polyfit(ns - n_c, ds, min(deg, len(ns) - 2), w=g[sel_j])
+        n_lo, n_hi = int(ns[0]), int(ns[-1])
 
-        # straight-line extension of the fitted curve outside the matched range
         n_clip = np.clip(n_near, n_lo, n_hi)
         curve = np.polyval(coef, n_clip - n_c)
-        slope_lo = np.polyval(np.polyder(coef), n_lo - n_c) if len(coef) > 1 else 0.0
-        slope_hi = np.polyval(np.polyder(coef), n_hi - n_c) if len(coef) > 1 else 0.0
-        curve = curve + np.where(n_near < n_lo, 0.5 * slope_lo * (n_near - n_lo), 0.0)
-        curve = curve + np.where(n_near > n_hi, 0.5 * slope_hi * (n_near - n_hi), 0.0)
+        if len(coef) > 1:
+            dcoef = np.polyder(coef)
+            slope_lo = np.polyval(dcoef, n_lo - n_c)
+            slope_hi = np.polyval(dcoef, n_hi - n_c)
+            curve = curve + np.where(n_near < n_lo, 0.5 * slope_lo * (n_near - n_lo), 0.0)
+            curve = curve + np.where(n_near > n_hi, 0.5 * slope_hi * (n_near - n_hi), 0.0)
 
         dev = np.abs(delta - curve)
-        g_tol_it = g_tol.copy()
-        strong = g >= 1.5
-        if np.any(strong):
-            near_gap = np.array(
-                [any((int(nn) + d) not in sel for d in (-1, 0, 1)) for nn in n_near],
-                dtype=bool,
-            )
-            g_tol_it = np.where(strong & near_gap, g_tol_it * 1.35, g_tol_it)
+        g_tol_it = g_tol
+        if has_strong:
+            if n_span_all <= 10000:
+                occ = np.zeros(n_span_all, dtype=bool)
+                occ[ns - n_min_all] = True
+                idx_nn = n_near - n_min_all
+                near_gap = (~occ[idx_nn - 1]) | (~occ[idx_nn]) | (~occ[idx_nn + 1])
+            else:
+                near_gap = ~(np.isin(n_near - 1, ns) & np.isin(n_near, ns) & np.isin(n_near + 1, ns))
+            g_tol_it = np.where(strong & near_gap, g_tol * 1.35, g_tol)
 
         tol_i = np.minimum(np.maximum(tol * pi0 * g_tol_it, sigma_z * sigma), tol_cap * pi0)
         in_range = (n_near >= n_lo - grow) & (n_near <= n_hi + grow)
         new = _largest_cluster(best_per_order(in_range & on_ridge & (dev <= tol_i), dev), max_gap)
-
         if len(new) < 3:
-            break
+            return {}
         sel = new
 
-    return {n: int(valid[j]) for n, j in sel.items()}
+    return {int(n): int(valid[j]) for n, j in sel.items()}
+
+
 
 
 def _polish_solution(
@@ -733,9 +873,24 @@ def _polish_solution(
     if f_rot_bounds is not None:
         lo = max(lo, f_rot_bounds[0])
         hi = min(hi, f_rot_bounds[1])
+
+    f_sel = freq[idx]
+    if k >= 0:
+        if m > 0:
+            f_phys_hi = (S_MAX / (2.0 + m * S_MAX)) * float(np.min(f_sel)) * (1.0 - 1e-6)
+            hi = min(hi, f_phys_hi)
+        elif m == 0:
+            hi = min(hi, 0.5 * S_MAX * float(np.min(f_sel)) * (1.0 - 1e-6))
+    else:
+        s_crit = tar_eval.s_crit(k, m)
+        if m - 2.0 / S_MAX_ROSSBY > 0:
+            lo = max(lo, (float(np.min(f_sel)) / (m - 2.0 / S_MAX_ROSSBY)) * (1.0 + 1e-6))
+        if m - 2.0 / s_crit > 0:
+            hi = min(hi, (float(np.max(f_sel)) / (m - 2.0 / s_crit)) * (1.0 - 1e-6))
+
     if hi <= lo:
         rms, f_rot, pi0, icpt = fit(f_rot0)
-        alpha = float((icpt / pi0) % 1.0)
+        alpha = float((icpt / pi0) % 1.0) if np.isfinite(pi0) and pi0 > 0 else 0.0
         return f_rot, pi0, alpha, rms
 
 
@@ -750,127 +905,6 @@ def _polish_solution(
     alpha = float((icpt / pi0) % 1.0)
     return f_rot, pi0, alpha, rms
 
-
-# def _ladder_score(
-#     n_matched: Dict[int, int],
-#     peq: np.ndarray,
-#     pi0: float,
-#     alpha: float,
-#     tol_final: float,
-#     weights: np.ndarray,
-#     snr: Optional[np.ndarray] = None,
-#     amp: Optional[np.ndarray] = None,
-#     amp_factor: Optional[np.ndarray] = None,
-#     detect_prob: float = 0.85,
-#     sigma_peq: Optional[np.ndarray] = None,
-#     sigma_z: float = 3.0,
-#     tol_cap: float = 0.15,
-# ) -> float:
-#     """
-#     Log-likelihood ratio of "pattern" vs "chance alignment": every matched order
-#     contributes ln(q / p), every empty order between the first and last match
-#     ln((1 - q) / (1 - p)), where p is the probability that an unrelated peak falls inside
-#     the tolerance window of an order (Poisson probability from the local density of peaks in P_eq;
-#     it approaches 1 for wide windows in dense regions, which then earn no credit). Peaks with a
-#     large P_eq uncertainty (``sigma_peq``) have wider windows, hence larger p and less credit.
-#     """
-#     n_all = np.array(sorted(n_matched))
-#     n_lo, n_hi = n_all.min(), n_all.max()
-#     n_real = peq / pi0 - alpha
-#     ok = np.isfinite(n_real)
-
-#     if sigma_peq is None:
-#         tol_j = np.full(len(peq), tol_final)
-#     else:
-#         tol_j = np.clip(sigma_z * np.nan_to_num(sigma_peq) / pi0, tol_final, tol_cap)
-#     tol_j = np.maximum(tol_j, tol_final)
-
-#     # Reference amplitude of the top modes in this ladder
-#     if amp is not None and len(n_matched) > 0:
-#         matched_amps = np.sort(amp[list(n_matched.values())])[::-1]
-#         ref_amp = float(np.median(matched_amps[: min(3, len(matched_amps))]))
-#     else:
-#         ref_amp = 0.0
-
-#     llr = 0.0
-#     for n in range(int(n_lo), int(n_hi) + 1):
-#         # Local peak density within +/- 3 orders of n
-#         loc_mask = ok & (np.abs(n_real - n) <= 3.5)
-#         loc_span = min(n + 3.5, n_hi + 0.5) - max(n - 3.5, n_lo - 0.5)
-#         loc_dens = max(loc_mask.sum() / max(loc_span, 1.0), 1.0)
-#         width_loc = 2.0 * np.median(tol_j[loc_mask]) if loc_mask.any() else 2.0 * tol_final
-#         p_loc = float(np.clip(1.0 - np.exp(-loc_dens * min(width_loc, 1.0)), 1e-3, 0.95))
-
-#         if n in n_matched:
-#             j = n_matched[n]
-#             p_j = p_loc
-#             q_j = detect_prob
-#             if snr is not None:
-#                 dens_j = max((loc_mask & (snr >= snr[j])).sum() / max(loc_span, 1.0), 0.25)
-#                 g_j = 1.0 if amp_factor is None else amp_factor[j]
-#                 p_j = float(np.clip(1.0 - np.exp(-dens_j * min(2.0 * tol_j[j] * g_j, 1.0)), 1e-3, 0.99))
-#             # Penalize grass-level peaks (< 10% of the pattern's top modes)
-#             # if amp is not None and ref_amp > 0 and amp[j] < 0.15 * ref_amp and snr is not None:
-#             #     rel = amp[j] / (0.15 * ref_amp)
-#             #     if amp[j] < 0.04 * ref_amp:
-#             #         # Deep pre-whitening grass (>600x weaker in power than dominant mode)
-#             #         q_j = min(q_j * rel, 0.7 * p_j)
-#             #     else:
-#             #         # Genuine weak wing range (4% - 15%): only penalize if region is crowded
-#             #         crowding = max(0.0, loc_dens - 0.8)
-#             #         if crowding > 0.0:
-#             #             q_j = detect_prob / (1.0 + crowding * (1.0 - rel) * 4.0)
-
-#             llr += weights[j] * np.log(max(q_j, 1e-4) / p_j)
-#         else:
-#             llr += np.log((1.0 - detect_prob) / (1.0 - p_loc))
-#     return float(llr)
-
-
-# def _ladder_score(
-#     n_matched: Dict[int, int],
-#     peq: np.ndarray,
-#     pi0: float,
-#     alpha: float,
-#     tol_final: float,
-#     weights: np.ndarray,
-#     snr: Optional[np.ndarray] = None,
-#     amp_factor: Optional[np.ndarray] = None,
-#     detect_prob: float = 0.85,
-#     sigma_peq: Optional[np.ndarray] = None,
-#     sigma_z: float = 3.0,
-#     tol_cap: float = 0.15,
-# ) -> float:
-
-#     n_all = np.array(sorted(n_matched))
-#     n_lo, n_hi = n_all.min(), n_all.max()
-#     n_real = peq / pi0 - alpha
-#     ok = np.isfinite(n_real)
-#     in_range = ok & (n_real >= n_lo - 0.5) & (n_real <= n_hi + 0.5)
-#     density = max(in_range.sum() / (n_hi - n_lo + 1.0), 1.0)
-#     if sigma_peq is None:
-#         tol_j = np.full(len(peq), tol_final)
-#     else:
-#         tol_j = np.clip(sigma_z * np.nan_to_num(sigma_peq) / pi0, tol_final, tol_cap)
-#     tol_j = np.maximum(tol_j, tol_final)
-#     width_bar = 2.0 * np.median(tol_j[in_range]) if in_range.any() else 0.0
-#     p_chance = float(np.clip(1.0 - np.exp(-density * min(width_bar, 1.0)), 1e-3, 0.95))
-
-#     llr = 0.0
-#     span = n_hi - n_lo + 1.0
-#     for n in range(int(n_lo), int(n_hi) + 1):
-#         if n in n_matched:
-#             j = n_matched[n]
-#             p_j = p_chance
-#             if snr is not None:
-#                 # chance of an unrelated peak at least this strong inside this peak's tolerance window
-#                 dens_j = max((in_range & (snr >= snr[j])).sum() / span, 0.2)
-#                 g_j = 1.0 if amp_factor is None else amp_factor[j]
-#                 p_j = float(np.clip(1.0 - np.exp(-dens_j * min(2.0 * tol_j[j] * g_j, 1.0)), 1e-3, 0.99))
-#             llr += weights[j] * np.log(detect_prob / p_j)
-#         else:
-#             llr += np.log((1.0 - detect_prob) / (1.0 - p_chance))
-#     return float(llr)
 
 def _order_llrs(
     n_matched: Dict[int, int],
@@ -1136,7 +1170,6 @@ def find_period_spacing_patterns(
     weights = np.where(peaks.is_comb_or_harm, 0.5, 1.0)
     sigma_f = _effective_freq_sigma(peaks, res_tol)
     centres = clean_idx[np.argsort(peaks.snr[clean_idx])[::-1][:n_centres]]
-    pi0_grid = np.arange(pi0_bounds[0], pi0_bounds[1] + pi0_step, pi0_step)
 
     # Empirical SNR rank quantile in (0, 1) within the g-mode regime
     u_rank = np.ones(len(peaks.snr), dtype=float)
@@ -1177,11 +1210,8 @@ def find_period_spacing_patterns(
             continue
         f_rot_grid = np.arange(f_lo, f_hi, f_rot_step)
 
-        grid = _rayleigh_candidates(freq[seeds], np.sqrt(peaks.snr[seeds]), tar_eval, k, m,
-                                    f_rot_grid, pi0_grid, n_grid_candidates,)
-        if len(seeds) > 6:
-            grid += _rayleigh_candidates(freq[seeds[:6]], np.sqrt(peaks.snr[seeds[:6]]), tar_eval, k, m,
-                                         f_rot_grid, pi0_grid, n_grid_candidates // 2,)
+        grid = grid = _rayleigh_candidates( freq[seeds], np.sqrt(peaks.snr[seeds]), k,  m, f_rot_grid,
+                                           pi0_bounds, pi0_step, n_grid_candidates, tar_eval,)
 
 
         # the Rayleigh statistic is also maximal at Pi_0 / 2; always score the 2 Pi_0 alias head to head
@@ -1928,6 +1958,7 @@ def plot_pattern_diagnostics(
     save_path: Optional[Union[str, Path]] = None,
     show: bool = False,
     spectrum: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    res_tol: float = 0.1,
 ) -> plt.Figure:
     """
     Create a 3-panel diagnostic figure:
@@ -2121,10 +2152,11 @@ def plot_pattern_diagnostics(
     lam_all[valid_all] = tar_eval(cand.k, cand.m, s_all[valid_all])
     good = valid_all & np.isfinite(lam_all) & (lam_all > 0)
 
-    peq_all = np.full_like(peaks.freq, np.nan)
-    peq_err_all = np.full_like(peaks.freq, np.nan)
-    peq_all[good] = (86400.0 / f_co_all[good]) * np.sqrt(lam_all[good])
-    peq_err_all[good] = peq_all[good] * (peaks.freq_err[good] / f_co_all[good])
+    peq_all = _p_eq(peaks.freq, cand.f_rot, cand.k, cand.m, tar_eval)
+    sigma_f_all = _effective_freq_sigma(peaks, res_tol)
+    peq_err_all = _sigma_peq(
+        peaks.freq, sigma_f_all, cand.f_rot, cand.k, cand.m, tar_eval, peq=peq_all
+    )
 
     phase_centered = ((peq_all / cand.pi_0 - cand.alpha_g + 0.5) % 1.0) - 0.5
     order_y = peq_all / cand.pi_0
@@ -2132,8 +2164,9 @@ def plot_pattern_diagnostics(
     ax_ech.axvspan(
         -glitch_frac, glitch_frac,
         color="tab:orange", alpha=0.15,
-        label=f"$\\pm {int(glitch_frac*100)}$% glitch band"
+        label=f"$\\pm {round(glitch_frac * 100)}$% glitch band",
     )
+
     ax_ech.axvline(
         0.0, color="tab:orange", ls="--", lw=1.5,
         label=f"Ridge ($\\alpha_g = {cand.alpha_g:.2f}$)"
@@ -2257,7 +2290,7 @@ def run_pattern_finder(
     amigo_root = base_path / f"{amigo_root_prefix}{red_name}"
     summary_csv = amigo_root / "all_stars_pattern_metadata.csv"
 
-    tar_eval = GyreTarEvaluator(gyre_path=gyre_path)
+    tar_eval = get_tar_evaluator(gyre_path=gyre_path)
     tic_list = _normalize_tics(TIC)
     results_by_tic: Dict[int, List[PatternCandidate]] = {}
 
@@ -2343,7 +2376,7 @@ def _process_single_star(
 
     base_path = Path(base_dir)
     amigo_root = base_path / f"{amigo_root_prefix}{red_name}"
-    tar_eval = GyreTarEvaluator(gyre_path=gyre_path)
+    tar_eval = get_tar_evaluator(gyre_path=gyre_path)
 
     try:
         sts_file = resolve_star_shadow_file(tic=tic, red_name=red_name, base_dir=base_path)
@@ -2411,7 +2444,9 @@ def run_pattern_finder_parallel(
     base_path = Path(base_dir)
     amigo_root = base_path / f"{amigo_root_prefix}{red_name}"
     summary_csv = amigo_root / "all_stars_pattern_metadata.csv"
-    tar_eval = GyreTarEvaluator(gyre_path=gyre_path)
+    tar_eval = get_tar_evaluator(gyre_path=gyre_path)
+    for k, m in set(modes) | set(secondary_modes):
+        tar_eval(k, m, np.array([1.0]))  # pre-load & cache TAR tables before forking
 
     tic_list = _normalize_tics(TIC)
     n_workers = n_workers or max(1, (os.cpu_count() or 2) - 1)
