@@ -33,10 +33,9 @@ TicInput = Union[int, float, str, Iterable[Union[int, float, str]]]
 
 
 PRIMARY_FALLBACK_MODES = [
-(0, 1),   # primary: prograde dipole (standard gate)
+(0, 1),   # primary prograde-dipole
 (-2, 1),  # fallback: even Rossby mode (strict gate)
 (0, 2),   # fallback: prograde sectoral quadrupole (strict gate)
-(1, 0),   # fallback: zonal dipole l=1, m=0 (strict gate)
 ]
 
 SECONDARY_LOCKED_MODES = [
@@ -868,7 +867,7 @@ def _polish_solution(
         rms = float(np.sqrt(np.average((peq - (icpt + slope * n)) ** 2, weights=wt**2)))
         return rms, f_rot, float(slope), float(icpt)
 
-    lo = max(1e-3, f_rot0 - f_rot_halfwidth)
+    lo = max(0.02, f_rot0 - f_rot_halfwidth)
     hi = f_rot0 + f_rot_halfwidth
     if f_rot_bounds is not None:
         lo = max(lo, f_rot_bounds[0])
@@ -1210,8 +1209,8 @@ def find_period_spacing_patterns(
             continue
         f_rot_grid = np.arange(f_lo, f_hi, f_rot_step)
 
-        grid = grid = _rayleigh_candidates( freq[seeds], np.sqrt(peaks.snr[seeds]), k,  m, f_rot_grid,
-                                           pi0_bounds, pi0_step, n_grid_candidates, tar_eval,)
+        grid = _rayleigh_candidates(freq[seeds], np.sqrt(peaks.snr[seeds]), k,  m, f_rot_grid,
+                                    pi0_bounds, pi0_step, n_grid_candidates, tar_eval,)
 
 
         # the Rayleigh statistic is also maximal at Pi_0 / 2; always score the 2 Pi_0 alias head to head
@@ -1410,21 +1409,33 @@ def _refine_candidate(
     if len(ns) == 4 and fill_frac < 0.51:
         return None
 
-    # Local peak anchoring: if the ladder misses the global top-3 peaks, require it to
-    # include a peak at least 50% as strong as the dominant peak in its own frequency band.
-    if k >= 0:
-        in_g = np.where(~not_g_mode)[0]
-        ref_idx = in_g if len(in_g) > 0 else np.arange(len(freq))
-        top3_g = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
-        top3_in_ladder = top3_g.issubset(idx_sorted.tolist())
+    # Reject narrow prewhitening/grass packets and faint tails (applies to g- and r-modes)
+    in_g = np.where(~not_g_mode)[0]
+    ref_idx = in_g if len(in_g) > 0 else np.arange(len(freq))
+    top3_g = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
+    top3_in_ladder = top3_g.issubset(idx_sorted.tolist())
 
-        if not top3_in_ladder:
-            pad = 1.5 * float(np.median(np.abs(np.diff(matched_freqs))))
-            in_band = (~not_g_mode) & (freq >= matched_freqs.min() - pad) & (freq <= matched_freqs.max() + pad)
-            if np.any(in_band):
-                local_max = float(np.max(peaks.amp[in_band]))
-                if float(np.max(peaks.amp[idx_sorted])) < 0.50 * local_max:
-                    return None
+    if not top3_in_ladder:
+        m_amps = np.sort(peaks.amp[idx_sorted])[::-1]
+        ar21 = float(m_amps[1] / m_amps[0]) if len(m_amps) >= 2 and m_amps[0] > 0 else 0.0
+        ar31 = float(m_amps[2] / m_amps[0]) if len(m_amps) >= 3 and m_amps[0] > 0 else 0.0
+
+        if ar21 < 0.20 or (ar31 < 0.12 and len(ns) <= 8):
+            return None
+
+        if peaks.freq_res is not None and peaks.freq_res > 0:
+            res_span = float(matched_freqs.max() - matched_freqs.min()) / peaks.freq_res
+            min_res_span = max(5.5, 1.05 * (len(ns) - 1))
+            if pi0 < 3600.0 and int(ns[0]) >= 30:
+                min_res_span = max(min_res_span, 8.5)
+            if res_span < min_res_span:
+                return None
+    elif peaks.freq_res is not None and peaks.freq_res > 0:
+        res_span = float(matched_freqs.max() - matched_freqs.min()) / peaks.freq_res
+        abs_min_span = 7.0 if (pi0 < 3800.0 and int(ns[0]) >= 30) else 5.0
+        if res_span < abs_min_span:
+            return None
+
 
     # Reject narrow prewhitening/grass packets clustered around one dominant peak
     # when stronger g-mode peaks exist elsewhere in the spectrum.
@@ -1480,13 +1491,15 @@ def _passes_fallback_gate(
     cand: PatternCandidate,
     peaks: PeakList,
     global_idx: Sequence[int],
+    tar_eval: GyreTarEvaluator,
+    min_period: float = 0.1,
 ) -> bool:
     """Strict acceptance rules for unconstrained rank-1 non-(0,1) fallbacks."""
     # 1. Higher score floor than (0, 1)
     if cand.score < 12.0:
         return False
 
-    # 2. Physical Pi_0 interior range (blocks low-Pi_0 micro-clusters and upper-edge noise)
+    # 2. Physical Pi_0 interior range
     if not (3300.0 <= cand.pi_0 <= 5800.0):
         return False
 
@@ -1498,16 +1511,20 @@ def _passes_fallback_gate(
     freqs = peaks.freq[idx]
     dn = np.diff(ns)
     n_consec = int(np.sum(dn == 1))
+    fill_frac = float(len(ns)) / float(ns[-1] - ns[0] + 1)
 
-    top3_idx = set(np.argsort(peaks.amp)[-min(3, len(peaks.amp)):].tolist())
+    in_g = np.where((1.0 / peaks.freq) > min_period)[0]
+    ref_idx = in_g if len(in_g) > 0 else np.arange(len(peaks.freq))
+    top3_idx = set(ref_idx[np.argsort(peaks.amp[ref_idx])[-min(3, len(ref_idx)):]].tolist())
     top3_all_matched = top3_idx.issubset(set(idx.tolist()))
 
     min_n = 5 if top3_all_matched else 6
     if len(ns) < min_n or n_consec < 2:
         return False
 
-    # 4. Prominence guard: block faint noise-shoulder fits beside a dominant peak
-    amp_ratio = float(np.max(peaks.amp[idx]) / max(float(np.max(peaks.amp)), 1e-12))
+    # 4. Prominence guard (relative to g-mode domain)
+    max_g_amp = float(np.max(peaks.amp[ref_idx]))
+    amp_ratio = float(np.max(peaks.amp[idx]) / max(max_g_amp, 1e-12))
     if amp_ratio < 0.20 and not top3_all_matched:
         return False
 
@@ -1518,18 +1535,42 @@ def _passes_fallback_gate(
         if float(np.median(df_per_order)) < min_res_factor * peaks.freq_res:
             return False
 
-    # 6. Rossby-specific physics: fast rotator + positive observed dP/dP slope
+    # 6. Rossby-specific guards (catch faint-tail fits that skip giant Rossby peaks)
     if cand.k < 0:
         if cand.f_rot < 1.0:
             return False
-        ps = 1.0 / freqs
-        p_ord = np.argsort(ps)
-        ps_a, ns_a = ps[p_ord], ns[p_ord]
-        dn_a = np.abs(np.diff(ns_a))
-        dp_a = np.diff(ps_a) * 86400.0 / dn_a
-        p_mid = 0.5 * (ps_a[:-1] + ps_a[1:])
-        if len(dp_a) < 2 or float(np.polyfit(p_mid, dp_a, 1)[0]) <= 0.0:
-            return False
+
+        if not top3_all_matched:
+            if fill_frac < 0.65 or n_consec < 3:
+                return False
+
+            m_amps = np.sort(peaks.amp[idx])[::-1]
+            ar21 = float(m_amps[1] / m_amps[0]) if len(m_amps) >= 2 and m_amps[0] > 0 else 0.0
+            if ar21 < 0.30:
+                return False
+
+            # Check clean unmatched peaks inside the exact Rossby frequency domain
+            s_crit = tar_eval.s_crit(cand.k, cand.m)
+            f_ross_lo = (cand.m - 2.0 / s_crit) * cand.f_rot
+            f_ross_hi = (cand.m - 2.0 / S_MAX_ROSSBY) * cand.f_rot
+            in_ross = (
+                (~peaks.is_comb_or_harm)
+                & (peaks.freq >= f_ross_lo)
+                & (peaks.freq <= f_ross_hi)
+            )
+            if np.any(in_ross):
+                ross_max = float(np.max(peaks.amp[in_ross]))
+                # Reject if the ladder misses the dominant Rossby peak by >45%
+                if float(m_amps[0]) < 0.55 * ross_max:
+                    return False
+                # Reject if >=2 unmatched clean peaks inside the Rossby domain tower
+                # above the ladder's 2nd-strongest mode (e.g. TIC12927700, TIC138939440)
+                matched_mask = np.zeros(len(peaks.freq), dtype=bool)
+                matched_mask[idx] = True
+                thresh = max(1.5 * float(m_amps[1]), 0.35 * ross_max)
+                n_missed_bright = int(np.sum(in_ross & (~matched_mask) & (peaks.amp > thresh)))
+                if n_missed_bright >= 2:
+                    return False
 
     return True
 
@@ -1604,7 +1645,8 @@ def find_star_patterns(
                 break  # unambiguous (0, 1) anchor; move to locked secondary pass
 
         else:
-            if not _passes_fallback_gate(best, peaks, global_idx):
+            min_period_val = finder_kwargs.get("min_period", 0.1)
+            if not _passes_fallback_gate(best, peaks, global_idx, tar_eval, min_period=min_period_val):
                 continue
             if accepted:
                 # Only override a provisional marginal (0, 1) fit with a much stronger fallback
@@ -1627,9 +1669,10 @@ def find_star_patterns(
     # ------------------------------------------------------------------
     ref = accepted[0]
     tried_modes = {(ref.k, ref.m)}
+    f_rot_half = 0.05
     sec_kwargs = {
         **base_kwargs,
-        "f_rot_bounds": (max(0.05, ref.f_rot - 0.05), ref.f_rot + 0.05),
+        "f_rot_bounds": (max(0.02, ref.f_rot - f_rot_half), ref.f_rot + f_rot_half),
         "pi0_bounds": (0.94 * ref.pi_0, 1.06 * ref.pi_0),
     }
 
@@ -1679,6 +1722,10 @@ def find_star_patterns(
 
         best = cands[0]
         global_idx = [int(unclaimed[i]) for i in best.matched_indices]
+        # Reject companions that ran into the +/-0.05 d^-1 box wall instead of locking onto ref.f_rot
+        if abs(best.f_rot - ref.f_rot) >= 0.9 * f_rot_half:
+            continue
+
 
         if (k, m) in {(0, 1), (-2, 1), (0, 2)}:
             if best.score < 8.0:
